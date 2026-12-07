@@ -33,6 +33,11 @@ export function classifierStatusLines(
   return [
     `classifier: ${config.classifierModel ?? "current session model"}`,
     `classifier fallbacks: ${config.classifierFallbackModels.join(" → ") || "none"}`,
+    `decision gate: ${
+      config.decisionGateMode === "off" || !config.decisionGateModel
+        ? "off"
+        : `${config.decisionGateMode} (${config.decisionGateModel}, threshold ${config.decisionGateAllowThreshold}, timeout ${config.decisionGateTimeoutMs}ms)`
+    }`,
     `last classifier model: ${state.lastClassifier?.model ?? "none"}`,
     `last classifier failures: ${failures.length === 0 ? "none" : failures.map(
       (failure) => `${failure.model} (${includeFailureReasons ? failure.reason : failure.kind})`,

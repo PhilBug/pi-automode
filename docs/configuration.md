@@ -77,6 +77,29 @@ The array uses replacement precedence: global, then trusted project-local, then 
 
 `/automode status` shows the primary model, fallback order, last-used model, and failed model attempts with reasons. `automode_inspect status` shows models and failure categories, but omits raw provider errors. Local decision logs include the last-used model and failure reasons even when `classifierIo` is off.
 
+### Structured decision-model fast gate (opt-in)
+
+Pi supports structured decision models (`type: "classifier"`, such as `github-copilot/gpt-6-luna-decisions`) via `ctx.modelRegistry.findOfType("classifier", ...)` and `ctx.modelRegistry.classify(...)`. You can enable an optional decision-model fast gate before the chat classifier:
+
+```json
+{
+  "autoMode": {
+    "decisionGateModel": "github-copilot/gpt-6-luna-decisions",
+    "decisionGateMode": "shadow",
+    "decisionGateAllowThreshold": 0.7,
+    "decisionGateTimeoutMs": 3000
+  }
+}
+```
+
+- `decisionGateModel`: `provider/model` string for a Pi `type: "classifier"` model. Structured classifier IDs cannot be used in `classifierModel`; putting one there triggers a resolution failure and continues through `classifierFallbackModels`.
+- `decisionGateMode`: `"off"` (default), `"shadow"`, or `"enforce"`. In `"shadow"` mode the gate evaluates eligible actions and logs `wouldAllow` and probabilities to local observability logs (`classifierIo: true`) while keeping the chat classifier authoritative. Uncalibrated models automatically downgrade `"enforce"` to `"shadow"`.
+- `decisionGateAllowThreshold`: finite number in `[0.6, 1.0]` (default `0.70`, clamped to the model profile floor).
+- `decisionGateTimeoutMs`: per-call timeout in milliseconds (`500`–`30000`, default `3000`). A local timeout escalates to the chat detailed stage; parent cancellation (`ctx.signal.aborted`) still fails closed immediately.
+- **Deterministic eligibility pre-filter**: only simple, single-command non-compound `bash` calls (<= 4 KB, no redirects, pipes, subshells, inline interpreters, `/tmp` references, destructive/remote verbs, forced `permissions.ask`, or protected paths) are sent to the decision model. Ineligible calls bypass the decision API completely.
+- **Data transfer**: eligible calls send only `environment`, `hard_deny`, `soft_deny`, and the action JSON — never repository instructions (`AGENTS.md`) or session transcripts.
+- **Trust boundary**: shared `.pi/automode.json` cannot set any `decisionGate*` key. Trusted `.pi/automode.local.json` may only disable (`"off"`) or tighten (`decisionGateAllowThreshold` higher, `decisionGateTimeoutMs` lower); enabling a new destination requires global config or `PI_AUTOMODE_SETTINGS_JSON`.
+
 `allowInsideWorkingDirectory` adds a deterministic allow tier for the file tools. The default value is `false`. The file tools are `read`, `write`, `edit`, `grep`, `find`, and `ls`.
 
 The value `allowInsideWorkingDirectory: true` allows access to paths inside the working directory without classifier review. Pi-automode sends access to outside paths to the classifier. This rule also applies to read calls.

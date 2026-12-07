@@ -150,7 +150,7 @@ function logClassifierIo(decision: ClassifyResult, log: LogCtx): void {
 
   for (const attempt of decision.io.attempts) {
     const response = attempt.response;
-    if (!response) continue;
+    if (!response || !response.usage) continue;
     log.logger.append({
       type: "message",
       timestamp: new Date(response.timestamp).toISOString(),
@@ -627,6 +627,20 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         !askRequiresClassifier &&
         !cfg.classifyReadOnlyTools &&
         READ_ONLY_TOOLS.has(event.toolName);
+      let protectedPathMatch = false;
+      if (event.toolName === "write" || event.toolName === "edit") {
+        const inputPath = extractInputPath(event.toolName, input);
+        if (inputPath !== undefined) {
+          const resolved =
+            resolveToolInputPath(event.toolName, ctx.cwd, inputPath) ??
+            inputPath;
+          const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+          const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
+          protectedPathMatch =
+            isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
+            isProtectedPath(policyPath, policyCwd, cfg.protectedPaths);
+        }
+      }
       if (
         (cfg.deniedPaths.length > 0 || cfg.allowInsideWorkingDirectory) &&
         PATH_BEARING_TOOLS.has(event.toolName)
@@ -760,6 +774,12 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         cfg,
         serializeClassifierAction(event.toolName, input),
         loadedContext,
+        {
+          toolName: event.toolName,
+          bashAnalysis,
+          askRequiresClassifier,
+          protectedPathMatch,
+        },
       );
       state.lastClassifier = decision.classifier;
       logClassifierIo(decision, logCtx);

@@ -48,7 +48,7 @@ export type ClassifierUsageLogEntry = {
   message: {
     role: "assistant";
     model: string;
-    usage: NonNullable<ClassifierIoAttempt["response"]>["usage"];
+    usage: NonNullable<NonNullable<ClassifierIoAttempt["response"]>["usage"]>;
   };
 };
 

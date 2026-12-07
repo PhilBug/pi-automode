@@ -67,6 +67,17 @@ export const DEFAULT_CLASSIFIER_TIMEOUT_MS = 20_000;
 /** Largest timeout that Node can represent without reducing it to 1 ms. */
 export const MAX_CLASSIFIER_TIMEOUT_MS = 2_147_483_647;
 
+/** Opt-in structured decision-model fast-stage gate defaults and bounds. */
+export const DEFAULT_DECISION_GATE_MODE = "off" as const;
+export const DEFAULT_DECISION_GATE_ALLOW_THRESHOLD = 0.7;
+export const MIN_DECISION_GATE_ALLOW_THRESHOLD = 0.6;
+export const MAX_DECISION_GATE_ALLOW_THRESHOLD = 1.0;
+export const DEFAULT_DECISION_GATE_TIMEOUT_MS = 3_000;
+export const MIN_DECISION_GATE_TIMEOUT_MS = 500;
+export const MAX_DECISION_GATE_TIMEOUT_MS = 30_000;
+export const DECISION_GATE_MAX_ACTION_BYTES = 4096;
+export const DECISION_GATE_MAX_CONTEXT_TOKENS = 128_000;
+
 /** Built-in trusted environment. Users extend this with `$defaults`. */
 export const DEFAULT_ENVIRONMENT = [
   "Trusted repo: the repository pi started in and its configured git remotes.",

@@ -1,5 +1,68 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { BashAnalysis } from "./bash.ts";
+
+export type DecisionGateMode = "off" | "shadow" | "enforce";
+
+/** Structural types for Pi's typed classifier registry (compatible with pi-ai ^0.86.0). */
+export type DecisionClassifierModel = {
+  type?: "classifier";
+  provider: string;
+  id: string;
+  name?: string;
+  api?: string;
+  contextWindow?: number;
+};
+
+export type DecisionClassifierQuestion =
+  | { type: "choice"; instructions: string; criteria: Record<string, string> }
+  | { type: "score"; instructions: string; criteria: string[] }
+  | { type: "bool"; instructions: string; criteria: { true: string; false: string } };
+
+export type DecisionClassifierContext = {
+  state: Record<string, unknown>;
+  questions: Record<string, DecisionClassifierQuestion>;
+};
+
+export type DecisionClassifierAnswer =
+  | { type: "choice"; choice: string; probabilities: Record<string, number>; confidence?: number }
+  | { type: "score"; score: number; confidence?: number }
+  | { type: "bool"; probability: number };
+
+export type DecisionClassifierResult = {
+  provider?: string;
+  model?: string;
+  answers?: Record<string, DecisionClassifierAnswer>;
+  usage?: AssistantMessage["usage"];
+  responseId?: string;
+  stopReason: "stop" | "error" | "aborted" | (string & {});
+  errorMessage?: string;
+  timestamp?: number;
+};
+
+export type DecisionRegistryApi = {
+  findOfType?: (
+    type: "classifier",
+    provider: string,
+    modelId: string,
+  ) => DecisionClassifierModel | undefined;
+  classify?: (
+    model: DecisionClassifierModel,
+    context: DecisionClassifierContext,
+    options?: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      sessionId?: string;
+    },
+  ) => Promise<DecisionClassifierResult>;
+};
+
+export type ClassifierActionContext = {
+  toolName: string;
+  bashAnalysis?: BashAnalysis;
+  askRequiresClassifier: boolean;
+  protectedPathMatch: boolean;
+};
 
 export type ClassifierReasoningLevel =
   | "low"
@@ -15,6 +78,7 @@ export type EffectiveClassifierReasoningLevel =
 
 export type ClassifierReasoning =
   | { mode: "server-default" }
+  | { mode: "not-applicable" }
   | {
     mode: "explicit";
     requestedLevel: ClassifierReasoningLevel;
@@ -41,6 +105,10 @@ export type AutoModeSettings = {
   classifierModel?: string;
   classifierFallbackModels?: string[];
   classifierReasoningLevel?: ClassifierReasoningLevel;
+  decisionGateModel?: string;
+  decisionGateMode?: DecisionGateMode;
+  decisionGateAllowThreshold?: number;
+  decisionGateTimeoutMs?: number;
   /** When true, read-only tools (read/grep/find/ls) are classified instead of auto-allowed. */
   classifyReadOnlyTools?: boolean;
   /** Override the fast-stage completion token budget (default 512). */
@@ -93,6 +161,10 @@ export type EffectiveConfig = {
   classifierModel?: string;
   classifierFallbackModels: string[];
   classifierReasoningLevel?: ClassifierReasoningLevel;
+  decisionGateModel?: string;
+  decisionGateMode: DecisionGateMode;
+  decisionGateAllowThreshold: number;
+  decisionGateTimeoutMs: number;
   classifyReadOnlyTools: boolean;
   fastClassifierMaxTokens: number;
   classifierTimeoutMs: number;
@@ -161,24 +233,38 @@ export type ClassifierRun = {
   }>;
 };
 
+export type DecisionGateAttemptMeta = {
+  mode: DecisionGateMode;
+  effectiveMode: DecisionGateMode;
+  schemaVersion: string;
+  threshold: number;
+  eligible: boolean;
+  ineligibleReason?: string;
+  wouldAllow?: boolean;
+  passed: boolean;
+  failureCode?: string;
+};
+
 /** One classifier attempt: the raw model response (or error) and parsed decision. */
 export type ClassifierIoAttempt = {
   model?: string;
   reasoning?: ClassifierReasoning;
-  stage: "fast" | "detailed";
+  stage: "decision" | "fast" | "detailed";
   attempt: number;
   response?: {
     stopReason?: string;
-    text: string;
+    text?: string;
     toolCalls?: Array<{
       name: string;
       arguments: Record<string, unknown>;
     }>;
+    decisionAnswers?: Record<string, DecisionClassifierAnswer>;
     model: string;
     timestamp: number;
-    usage: AssistantMessage["usage"];
+    usage?: AssistantMessage["usage"];
     errorMessage?: string;
   };
+  decisionGate?: DecisionGateAttemptMeta;
   parsed?: ClassificationDecision;
   error?: string;
   durationMs: number;
@@ -194,6 +280,8 @@ export type ClassifierIo = {
     action: string;
     fastInstruction: string;
     detailedInstruction: string;
+    decisionState?: Record<string, unknown>;
+    decisionQuestions?: Record<string, DecisionClassifierQuestion>;
   };
   attempts: ClassifierIoAttempt[];
   durationMs: number;
@@ -223,4 +311,5 @@ export type ClassifyAction = (
   config: EffectiveConfig,
   action: string,
   loadedContext: string,
+  actionContext?: ClassifierActionContext,
 ) => Promise<ClassifyResult>;

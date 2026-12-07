@@ -13,6 +13,9 @@ import {
   DEFAULT_ALLOW_INSIDE_WORKING_DIRECTORY,
   DEFAULT_CLASSIFIER_TIMEOUT_MS,
   DEFAULT_CLASSIFY_READ_ONLY_TOOLS,
+  DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
+  DEFAULT_DECISION_GATE_MODE,
+  DEFAULT_DECISION_GATE_TIMEOUT_MS,
   DEFAULT_DENIED_PATHS,
   DEFAULT_ENVIRONMENT,
   DEFAULT_FAST_CLASSIFIER_MAX_TOKENS,
@@ -23,6 +26,10 @@ import {
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_SOFT_DENY,
   MAX_CLASSIFIER_TIMEOUT_MS,
+  MAX_DECISION_GATE_ALLOW_THRESHOLD,
+  MAX_DECISION_GATE_TIMEOUT_MS,
+  MIN_DECISION_GATE_ALLOW_THRESHOLD,
+  MIN_DECISION_GATE_TIMEOUT_MS,
   PI_PROJECT_LOCAL_SETTINGS,
   PI_PROJECT_SHARED_SETTINGS,
   piGlobalSettingsPaths,
@@ -38,6 +45,7 @@ import type {
   AutoModeSettings,
   ClassifierReasoningLevel,
   ConfigLoadResult,
+  DecisionGateMode,
   EffectiveConfig,
   LoadedSettingsFile,
   LogConfig,
@@ -284,6 +292,10 @@ export function validateSettingsFile(
         "classifierFallbackModels",
         "classifierReasoningLevel",
         "classifierTimeoutMs",
+        "decisionGateModel",
+        "decisionGateMode",
+        "decisionGateAllowThreshold",
+        "decisionGateTimeoutMs",
         "classifyReadOnlyTools",
         "fastClassifierMaxTokens",
         "allowInsideWorkingDirectory",
@@ -341,6 +353,38 @@ export function validateSettingsFile(
       ) {
         diagnostics.push(
           `${source}: autoMode.classifierTimeoutMs must be an integer from 1000 through ${MAX_CLASSIFIER_TIMEOUT_MS}`,
+        );
+      }
+      if (
+        hasOwn(autoMode, "decisionGateModel") &&
+        !isValidClassifierModel(autoMode.decisionGateModel)
+      ) {
+        diagnostics.push(
+          `${source}: autoMode.decisionGateModel must be a provider/model string`,
+        );
+      }
+      if (
+        hasOwn(autoMode, "decisionGateMode") &&
+        !isDecisionGateMode(autoMode.decisionGateMode)
+      ) {
+        diagnostics.push(
+          `${source}: autoMode.decisionGateMode must be one of off, shadow, enforce`,
+        );
+      }
+      if (
+        hasOwn(autoMode, "decisionGateAllowThreshold") &&
+        !isValidDecisionGateAllowThreshold(autoMode.decisionGateAllowThreshold)
+      ) {
+        diagnostics.push(
+          `${source}: autoMode.decisionGateAllowThreshold must be a finite number from ${MIN_DECISION_GATE_ALLOW_THRESHOLD} through ${MAX_DECISION_GATE_ALLOW_THRESHOLD}`,
+        );
+      }
+      if (
+        hasOwn(autoMode, "decisionGateTimeoutMs") &&
+        !isValidDecisionGateTimeout(autoMode.decisionGateTimeoutMs)
+      ) {
+        diagnostics.push(
+          `${source}: autoMode.decisionGateTimeoutMs must be an integer from ${MIN_DECISION_GATE_TIMEOUT_MS} through ${MAX_DECISION_GATE_TIMEOUT_MS}`,
         );
       }
       if (
@@ -616,6 +660,87 @@ function validFastClassifierBudget(value: unknown): value is number {
   return Number.isInteger(value) && Number(value) >= 16;
 }
 
+const DECISION_GATE_MODES = new Set<DecisionGateMode>([
+  "off",
+  "shadow",
+  "enforce",
+]);
+
+const DECISION_GATE_KEYS = [
+  "decisionGateModel",
+  "decisionGateMode",
+  "decisionGateAllowThreshold",
+  "decisionGateTimeoutMs",
+] as const;
+
+export function isDecisionGateMode(value: unknown): value is DecisionGateMode {
+  return typeof value === "string" &&
+    DECISION_GATE_MODES.has(value as DecisionGateMode);
+}
+
+function isValidDecisionGateAllowThreshold(value: unknown): value is number {
+  return typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= MIN_DECISION_GATE_ALLOW_THRESHOLD &&
+    value <= MAX_DECISION_GATE_ALLOW_THRESHOLD;
+}
+
+function isValidDecisionGateTimeout(value: unknown): value is number {
+  return Number.isInteger(value) &&
+    Number(value) >= MIN_DECISION_GATE_TIMEOUT_MS &&
+    Number(value) <= MAX_DECISION_GATE_TIMEOUT_MS;
+}
+
+function applyDecisionGateScalars(
+  base: EffectiveConfig,
+  settings: AutoModeSettings | undefined,
+  scope: "trusted" | "project-local",
+): EffectiveConfig {
+  if (!settings) return base;
+  if (scope === "project-local") {
+    // Project-local config cannot enable a new data destination or relax bounds;
+    // it may only disable the gate or tighten threshold/timeout.
+    const nextMode = settings.decisionGateMode === "off"
+      ? "off"
+      : base.decisionGateMode;
+    const nextThreshold =
+      isValidDecisionGateAllowThreshold(settings.decisionGateAllowThreshold) &&
+        settings.decisionGateAllowThreshold > base.decisionGateAllowThreshold
+        ? settings.decisionGateAllowThreshold
+        : base.decisionGateAllowThreshold;
+    const nextTimeout =
+      isValidDecisionGateTimeout(settings.decisionGateTimeoutMs) &&
+        settings.decisionGateTimeoutMs < base.decisionGateTimeoutMs
+        ? settings.decisionGateTimeoutMs
+        : base.decisionGateTimeoutMs;
+    return {
+      ...base,
+      decisionGateMode: nextMode,
+      decisionGateAllowThreshold: nextThreshold,
+      decisionGateTimeoutMs: nextTimeout,
+    };
+  }
+  return {
+    ...base,
+    decisionGateModel: isValidClassifierModel(settings.decisionGateModel)
+      ? settings.decisionGateModel
+      : base.decisionGateModel,
+    decisionGateMode: isDecisionGateMode(settings.decisionGateMode)
+      ? settings.decisionGateMode
+      : base.decisionGateMode,
+    decisionGateAllowThreshold: isValidDecisionGateAllowThreshold(
+        settings.decisionGateAllowThreshold,
+      )
+      ? settings.decisionGateAllowThreshold
+      : base.decisionGateAllowThreshold,
+    decisionGateTimeoutMs: isValidDecisionGateTimeout(
+        settings.decisionGateTimeoutMs,
+      )
+      ? settings.decisionGateTimeoutMs
+      : base.decisionGateTimeoutMs,
+  };
+}
+
 function validClassifierTimeout(value: unknown): value is number {
   return Number.isInteger(value) &&
     Number(value) >= 1000 &&
@@ -700,6 +825,9 @@ export function buildEffectiveConfigFromSources(
   let config: EffectiveConfig = {
     enabled: true,
     classifierFallbackModels: [],
+    decisionGateMode: DEFAULT_DECISION_GATE_MODE,
+    decisionGateAllowThreshold: DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
+    decisionGateTimeoutMs: DEFAULT_DECISION_GATE_TIMEOUT_MS,
     classifyReadOnlyTools: DEFAULT_CLASSIFY_READ_ONLY_TOOLS,
     allowInsideWorkingDirectory: DEFAULT_ALLOW_INSIDE_WORKING_DIRECTORY,
     deniedPaths: [...DEFAULT_DENIED_PATHS],
@@ -723,10 +851,21 @@ export function buildEffectiveConfigFromSources(
   const projectSharedSettings = sources.projectSharedSettings ?? [];
   const inlineSettings = sources.inlineSettings ?? [];
 
-  const configurableSettings = [
-    ...globalSettings,
-    ...projectLocalSettings,
-    ...inlineSettings,
+  const scopedSettings: Array<
+    { settings: SettingsFile; decisionScope: "trusted" | "project-local" }
+  > = [
+    ...globalSettings.map((settings) => ({
+      settings,
+      decisionScope: "trusted" as const,
+    })),
+    ...projectLocalSettings.map((settings) => ({
+      settings,
+      decisionScope: "project-local" as const,
+    })),
+    ...inlineSettings.map((settings) => ({
+      settings,
+      decisionScope: "trusted" as const,
+    })),
   ];
   const environment = createRuleAccumulator(DEFAULT_ENVIRONMENT);
   const allow = createRuleAccumulator(DEFAULT_ALLOW);
@@ -735,8 +874,9 @@ export function buildEffectiveConfigFromSources(
   const softDeny = createRuleAccumulator(DEFAULT_SOFT_DENY);
   const hardDeny = createRuleAccumulator(DEFAULT_HARD_DENY);
 
-  for (const settings of configurableSettings) {
+  for (const { settings, decisionScope } of scopedSettings) {
     config = applyAutoModeScalars(config, settings.autoMode);
+    config = applyDecisionGateScalars(config, settings.autoMode, decisionScope);
     applyRuleSetting(environment, settings.autoMode?.environment);
     applyRuleSetting(allow, settings.autoMode?.allow);
     applyRuleSetting(protectedPaths, settings.autoMode?.protectedPaths);
@@ -799,6 +939,66 @@ function loadedSettingsDiagnostics(
   files: Array<LoadedSettingsFile | undefined>,
 ): string[] {
   return files.flatMap((file) => file?.diagnostics ?? []);
+}
+
+function ignoredSharedDecisionGateDiagnostics(
+  files: Array<LoadedSettingsFile | undefined>,
+): string[] {
+  return files.flatMap((file) => {
+    const autoMode = file?.settings?.autoMode;
+    if (!file || !autoMode || typeof autoMode !== "object") return [];
+    const present = DECISION_GATE_KEYS.filter((key) => hasOwn(autoMode, key));
+    if (present.length === 0) return [];
+    return [
+      `${file.path}: ${present.map((key) => `autoMode.${key}`).join(", ")} ignored in shared project config. Configure decision gate settings globally or inline instead`,
+    ];
+  });
+}
+
+function ignoredProjectLocalDecisionGateDiagnostics(
+  files: Array<LoadedSettingsFile | undefined>,
+  globalBase: EffectiveConfig,
+): string[] {
+  const diagnostics: string[] = [];
+  let current = globalBase;
+  for (const file of files) {
+    const autoMode = file?.settings?.autoMode;
+    if (!file || !autoMode || typeof autoMode !== "object") continue;
+    if (hasOwn(autoMode, "decisionGateModel")) {
+      diagnostics.push(
+        `${file.path}: autoMode.decisionGateModel is ignored in project-local config. Configure it globally or inline instead`,
+      );
+    }
+    if (
+      hasOwn(autoMode, "decisionGateMode") &&
+      isDecisionGateMode(autoMode.decisionGateMode) &&
+      autoMode.decisionGateMode !== "off"
+    ) {
+      diagnostics.push(
+        `${file.path}: autoMode.decisionGateMode="${autoMode.decisionGateMode}" is ignored in project-local config (project-local may only disable with "off")`,
+      );
+    }
+    if (
+      hasOwn(autoMode, "decisionGateAllowThreshold") &&
+      isValidDecisionGateAllowThreshold(autoMode.decisionGateAllowThreshold) &&
+      autoMode.decisionGateAllowThreshold <= current.decisionGateAllowThreshold
+    ) {
+      diagnostics.push(
+        `${file.path}: autoMode.decisionGateAllowThreshold (${autoMode.decisionGateAllowThreshold}) is ignored in project-local config because it does not tighten ${current.decisionGateAllowThreshold}`,
+      );
+    }
+    if (
+      hasOwn(autoMode, "decisionGateTimeoutMs") &&
+      isValidDecisionGateTimeout(autoMode.decisionGateTimeoutMs) &&
+      autoMode.decisionGateTimeoutMs >= current.decisionGateTimeoutMs
+    ) {
+      diagnostics.push(
+        `${file.path}: autoMode.decisionGateTimeoutMs (${autoMode.decisionGateTimeoutMs}) is ignored in project-local config because it does not tighten ${current.decisionGateTimeoutMs}`,
+      );
+    }
+    current = applyDecisionGateScalars(current, autoMode, "project-local");
+  }
+  return diagnostics;
 }
 
 function ignoredSharedAllowDiagnostics(
@@ -869,6 +1069,17 @@ export function loadEffectiveConfigWithDiagnostics(
   const sharedAllowDiagnostics = ignoredSharedAllowDiagnostics(
     projectSharedFiles,
   );
+  const sharedDecisionGateDiagnostics = ignoredSharedDecisionGateDiagnostics(
+    projectSharedFiles,
+  );
+  const globalOnlyConfig = buildEffectiveConfigFromSources({
+    globalSettings: loadedSettingsToSettings(globalFiles),
+  });
+  const localDecisionGateDiagnostics =
+    ignoredProjectLocalDecisionGateDiagnostics(
+      projectLocalFiles,
+      globalOnlyConfig,
+    );
 
   return {
     config: buildEffectiveConfigFromSources({
@@ -880,6 +1091,8 @@ export function loadEffectiveConfigWithDiagnostics(
     diagnostics: [
       ...fileDiagnostics,
       ...sharedAllowDiagnostics,
+      ...sharedDecisionGateDiagnostics,
+      ...localDecisionGateDiagnostics,
       ...diagnostics,
     ],
   };

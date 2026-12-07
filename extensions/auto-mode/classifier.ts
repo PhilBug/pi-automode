@@ -16,6 +16,7 @@ import {
   CLASSIFIER_SYSTEM_PROMPT,
   DEFAULT_FAST_CLASSIFIER_MAX_TOKENS,
 } from "./constants.ts";
+import { runDecisionGate } from "./decision-gate.ts";
 import { formatModelSpec, parseModelSpec } from "./model.ts";
 import { buildClassifierTranscript } from "./transcript.ts";
 import type {
@@ -26,6 +27,7 @@ import type {
   ClassifierReasoningLevel,
   ClassifierReasoningLog,
   ClassifyResult,
+  DecisionRegistryApi,
   EffectiveClassifierReasoningLevel,
   EffectiveConfig,
 } from "./types.ts";
@@ -85,7 +87,27 @@ async function resolveClassifier(
     return { reasoning, failure: { kind: "resolution", reason: String(error) } };
   }
   if (!model) {
-    return { reasoning, failure: { kind: "resolution", reason: "Classifier model is unavailable." } };
+    const parsed = configured ? parseModelSpec(configured) : undefined;
+    const typedRegistry = ctx.modelRegistry as unknown as DecisionRegistryApi;
+    let isStructuredClassifier = false;
+    if (parsed && typeof typedRegistry.findOfType === "function") {
+      try {
+        isStructuredClassifier = Boolean(
+          typedRegistry.findOfType("classifier", parsed.provider, parsed.id),
+        );
+      } catch {
+        isStructuredClassifier = false;
+      }
+    }
+    return {
+      reasoning,
+      failure: {
+        kind: "resolution",
+        reason: isStructuredClassifier
+          ? "Structured classifier models belong in autoMode.decisionGateModel, not autoMode.classifierModel."
+          : "Classifier model is unavailable.",
+      },
+    };
   }
 
   const { rawComplete, simpleComplete } = createRegistryCompletionFns(
@@ -732,6 +754,61 @@ export async function classifyWithRetry(
   return { decision: "block", tier: "none", reason: lastReason };
 }
 
+/** Run detailed classification with exact-request context validation and retries. */
+export async function classifyDetailedStage(
+  completeFn: ClassifierCompletionFn,
+  classifier: {
+    model: Model<any>;
+    apiKey?: string;
+    headers?: ProviderHeaders;
+    env?: Record<string, string>;
+  },
+  prompt: {
+    systemPrompt: string;
+    contextMessage: UserMessage;
+    actionMessage: UserMessage;
+  },
+  signal: AbortSignal | undefined,
+  options: Omit<StagedClassifierOptions, "fastClassifierMaxTokens">,
+): Promise<ClassifierStageResult> {
+  if (signal?.aborted) return CANCELLED;
+  const detailedPrompt: ClassifierCompletionContext = {
+    systemPrompt: prompt.systemPrompt,
+    messages: [
+      prompt.contextMessage,
+      prompt.actionMessage,
+      stageMessage(CLASSIFIER_DETAILED_INSTRUCTION),
+    ],
+    tools: [CLASSIFIER_DECISION_TOOL],
+  };
+  const detailedLimitReason = classifierRequestLimitReason(
+    classifier.model.contextWindow,
+    classifier.model.maxTokens,
+    options.reasoningLevel,
+    DETAILED_CLASSIFIER_MAX_TOKENS,
+    "detailed",
+    detailedPrompt,
+  );
+  if (detailedLimitReason) {
+    return { decision: "block", tier: "none", reason: detailedLimitReason };
+  }
+
+  return classifyWithRetry(
+    completeFn,
+    classifier,
+    detailedPrompt,
+    signal,
+    {
+      stage: "detailed",
+      sessionId: options.sessionId,
+      cacheRetention: "short",
+      timeoutMs: options.timeoutMs,
+      reasoningLevel: options.reasoningLevel,
+      onAttempt: options.onAttempt,
+    },
+  );
+}
+
 /** Run the one-token conservative gate, then detailed review only when requested. */
 export async function classifyInStages(
   completeFn: ClassifierCompletionFn,
@@ -843,41 +920,12 @@ export async function classifyInStages(
     };
   }
 
-  const detailedPrompt: ClassifierCompletionContext = {
-    systemPrompt: prompt.systemPrompt,
-    messages: [
-      prompt.contextMessage,
-      prompt.actionMessage,
-      stageMessage(CLASSIFIER_DETAILED_INSTRUCTION),
-    ],
-    tools: [CLASSIFIER_DECISION_TOOL],
-  };
-  const detailedLimitReason = classifierRequestLimitReason(
-    classifier.model.contextWindow,
-    classifier.model.maxTokens,
-    options.reasoningLevel,
-    DETAILED_CLASSIFIER_MAX_TOKENS,
-    "detailed",
-    detailedPrompt,
-  );
-  if (detailedLimitReason) {
-    return { decision: "block", tier: "none", reason: detailedLimitReason };
-  }
-
-  return classifyWithRetry(
-    completeFn,
-    classifier,
-    detailedPrompt,
-    signal,
-    {
-      stage: "detailed",
-      sessionId: options.sessionId,
-      cacheRetention: "short",
-      timeoutMs: options.timeoutMs,
-      reasoningLevel: options.reasoningLevel,
-      onAttempt: options.onAttempt,
-    },
-  );
+  return classifyDetailedStage(completeFn, classifier, prompt, signal, {
+    sessionId: options.sessionId,
+    timeoutMs: options.timeoutMs,
+    reasoningLevel: options.reasoningLevel,
+    onAttempt: options.onAttempt,
+  });
 }
 
 export function classifierCacheSessionId(ctx: ExtensionContext): string {
@@ -892,6 +940,7 @@ export const defaultClassifyAction: ClassifyAction = async (
   config,
   action,
   loadedContext,
+  actionContext,
 ): Promise<ClassifyResult> => {
   const run: NonNullable<ClassifyResult["classifier"]> = { failures: [] };
   let result: ClassifyResult = {
@@ -917,7 +966,7 @@ export const defaultClassifyAction: ClassifyAction = async (
   };
   const attempts: ClassifierIoAttempt[] = [];
   const started = Date.now();
-  const ioPrompt = {
+  const ioPrompt: NonNullable<ClassifyResult["io"]>["prompt"] = {
     system: systemPrompt,
     context: contextText,
     action,
@@ -925,6 +974,73 @@ export const defaultClassifyAction: ClassifyAction = async (
     detailedInstruction: CLASSIFIER_DETAILED_INSTRUCTION,
   };
   const actionMessage = buildClassifierActionMessage(action);
+  const sessionId = classifierCacheSessionId(ctx);
+
+  let skipChatFastStage = false;
+  if (config.decisionGateMode !== "off" && config.decisionGateModel) {
+    const gateResult = await runDecisionGate(
+      ctx,
+      config,
+      action,
+      actionContext,
+      sessionId,
+      (attempt) => attempts.push(attempt),
+    );
+    if (gateResult.outcome === "cancelled") {
+      return {
+        ...CANCELLED,
+        reasoning: { mode: "not-applicable" },
+        classifier: run,
+        io: {
+          model: gateResult.modelSpec,
+          reasoning: { mode: "not-applicable" },
+          prompt: ioPrompt,
+          attempts,
+          durationMs: Date.now() - started,
+        },
+      };
+    }
+    if (gateResult.context) {
+      ioPrompt.decisionState = gateResult.context.state;
+      ioPrompt.decisionQuestions = gateResult.context.questions;
+    }
+    if (gateResult.outcome === "allow") {
+      run.model = gateResult.modelSpec;
+      const decision: ClassificationDecision = {
+        decision: "allow",
+        tier: "none",
+        reason: "Decision gate allowed routine action.",
+      };
+      return {
+        ...decision,
+        reasoning: { mode: "not-applicable" },
+        classifier: run,
+        io: {
+          model: gateResult.modelSpec,
+          reasoning: { mode: "not-applicable" },
+          prompt: ioPrompt,
+          attempts,
+          durationMs: Date.now() - started,
+        },
+      };
+    }
+    if (gateResult.failureCode) {
+      const failureKind =
+        gateResult.failureCode === "model_unavailable" ||
+        gateResult.failureCode === "registry_unsupported" ||
+        gateResult.failureCode === "invalid_model_spec" ||
+        gateResult.failureCode === "resolution_error"
+          ? "resolution"
+          : "request";
+      run.failures.push({
+        model: gateResult.modelSpec,
+        kind: failureKind,
+        reason: gateResult.failureCode,
+      });
+    }
+    skipChatFastStage = gateResult.effectiveMode === "enforce" && gateResult.ran;
+  }
+
   for (const configured of [config.classifierModel, ...config.classifierFallbackModels]) {
     if (ctx.signal?.aborted) {
       result = { ...CANCELLED, reasoning: result.reasoning };
@@ -950,22 +1066,33 @@ export const defaultClassifyAction: ClassifyAction = async (
     const classifier = resolution.classifier;
     const completionPlan = resolution.completionPlan;
     const model = formatModelSpec(classifier.model);
-    const { failure, ...decision } = await classifyInStages(
-      completionPlan.completeFn,
-      classifier,
-      { systemPrompt, contextMessage, actionMessage },
-      ctx.signal,
-      {
-        sessionId: classifierCacheSessionId(ctx),
-        fastClassifierMaxTokens: config.fastClassifierMaxTokens,
-        timeoutMs: config.classifierTimeoutMs,
-        reasoningLevel: completionPlan.reasoningLevel,
-        onAttempt: (attempt) => {
-          run.model = model;
-          attempts.push({ ...attempt, model, reasoning: completionPlan.reasoning });
-        },
+    const stageOptions = {
+      sessionId,
+      timeoutMs: config.classifierTimeoutMs,
+      reasoningLevel: completionPlan.reasoningLevel,
+      onAttempt: (attempt: ClassifierIoAttempt) => {
+        run.model = model;
+        attempts.push({ ...attempt, model, reasoning: completionPlan.reasoning });
       },
-    );
+    };
+    const { failure, ...decision } = skipChatFastStage
+      ? await classifyDetailedStage(
+        completionPlan.completeFn,
+        classifier,
+        { systemPrompt, contextMessage, actionMessage },
+        ctx.signal,
+        stageOptions,
+      )
+      : await classifyInStages(
+        completionPlan.completeFn,
+        classifier,
+        { systemPrompt, contextMessage, actionMessage },
+        ctx.signal,
+        {
+          ...stageOptions,
+          fastClassifierMaxTokens: config.fastClassifierMaxTokens,
+        },
+      );
     result = {
       ...(ctx.signal?.aborted ? CANCELLED : decision),
       reasoning: completionPlan.reasoning,
@@ -979,6 +1106,15 @@ export const defaultClassifyAction: ClassifyAction = async (
     };
     if (ctx.signal?.aborted || failure !== "infrastructure") break;
     run.failures.push({ model, kind: "request", reason: decision.reason });
+  }
+  if (!io && attempts.length > 0) {
+    io = {
+      model: run.model ?? config.decisionGateModel ?? config.classifierModel ?? "unknown",
+      reasoning: result.reasoning as ClassifierReasoning,
+      prompt: ioPrompt,
+      attempts,
+      durationMs: Date.now() - started,
+    };
   }
   if (io) io.durationMs = Date.now() - started;
   return { ...result, classifier: run, ...(io ? { io } : {}) };
