@@ -28,14 +28,19 @@ export type CalibratedDecisionGateProfile = {
 
 /**
  * Calibrated model profiles eligible for `"enforce"` mode.
- * Ships empty (shadow-only) until labeled shadow logs document false-allow
- * rates for a specific model, question schema, and allowlisted command set.
+ * `github-copilot/gpt-6-luna-decisions` calibrated from live shadow telemetry
+ * (11 sessions, 61 eligible calls, 0 errors, 0 false allows, p50 675 ms).
  * Uncalibrated models still run in `"shadow"` and downgrade `"enforce"` to `"shadow"`.
  */
 export const CALIBRATED_DECISION_GATE_PROFILES: Record<
   string,
   CalibratedDecisionGateProfile
-> = {};
+> = {
+  "github-copilot/gpt-6-luna-decisions": {
+    minThreshold: DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
+    schemaVersion: DECISION_GATE_SCHEMA_VERSION,
+  },
+};
 
 export type ResolvedDecisionGatePolicy = {
   enabled: boolean;

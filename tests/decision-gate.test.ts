@@ -523,9 +523,9 @@ test("evaluateDecisionGateResult strictly validates schema, probability bounds [
   );
 });
 
-test("CALIBRATED_DECISION_GATE_PROFILES ships empty (shadow-only) and statusText shows downgrade clearly", () => {
-  assert.equal(Object.keys(CALIBRATED_DECISION_GATE_PROFILES).length, 0);
-  const status = statusText(
+test("CALIBRATED_DECISION_GATE_PROFILES calibrates gpt-6-luna-decisions and statusText shows uncalibrated downgrade clearly", () => {
+  assert.ok(CALIBRATED_DECISION_GATE_PROFILES[CALIBRATED_MODEL]);
+  const calibratedStatus = statusText(
     baseConfig({
       decisionGateModel: CALIBRATED_MODEL,
       decisionGateMode: "enforce",
@@ -533,8 +533,18 @@ test("CALIBRATED_DECISION_GATE_PROFILES ships empty (shadow-only) and statusText
     }),
     baseState(),
   );
-  assert.match(status, /decision gate: shadow \(enforce requested; model not calibrated\)/);
-  assert.match(status, /threshold 0\.7 \(configured 0\.65\)/);
+  assert.match(calibratedStatus, /decision gate: enforce \(github-copilot\/gpt-6-luna-decisions/);
+  assert.match(calibratedStatus, /threshold 0\.7 \(configured 0\.65\)/);
+
+  const uncalibratedStatus = statusText(
+    baseConfig({
+      decisionGateModel: "other/uncalibrated-decision",
+      decisionGateMode: "enforce",
+      decisionGateAllowThreshold: 0.7,
+    }),
+    baseState(),
+  );
+  assert.match(uncalibratedStatus, /decision gate: shadow \(enforce requested; model not calibrated\)/);
 });
 
 test("shadow mode logs decision scores and wouldAllow without changing authoritative chat verdict", async () => {
@@ -588,7 +598,7 @@ test("enforce mode fast-allows calibrated model above threshold without calling 
 test("uncalibrated model in enforce mode automatically downgrades to shadow", async () => {
   const h = createHarness({
     mode: "enforce",
-    gateModel: CALIBRATED_MODEL,
+    gateModel: "other/uncalibrated-decision",
     classify: async () => decisionResult(0.99),
     chatComplete: async (_id, stage) =>
       stage === "fast" ? chatResponse("0") : chatDecision("allow"),
@@ -907,7 +917,7 @@ test("hook integration emits ccusage only when usage exists and redacts probabil
     assert.equal(statusJson.includes("wouldAllow"), false);
     assert.match(
       statusText(config, baseState()),
-      /decision gate: shadow \(enforce requested; model not calibrated\) \(github-copilot\/gpt-6-luna-decisions/,
+      /decision gate: enforce \(github-copilot\/gpt-6-luna-decisions/,
     );
 
     // Check JSONL entries: 1 decision ccusage message + 1 chat detailed ccusage message = 2 total (not 3)
