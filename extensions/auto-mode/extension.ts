@@ -640,6 +640,25 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
             isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
             isProtectedPath(policyPath, policyCwd, cfg.protectedPaths);
         }
+      } else if (
+        event.toolName === "bash" &&
+        bashAnalysis &&
+        bashAnalysis.commands.length === 1 &&
+        bashAnalysis.commands[0]
+      ) {
+        const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
+        for (const arg of bashAnalysis.commands[0].effectiveCommand.args) {
+          if (!arg || arg.startsWith("-")) continue;
+          const resolved = resolveToolInputPath("read", ctx.cwd, arg) ?? arg;
+          const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+          if (
+            isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
+            isProtectedPath(policyPath, policyCwd, cfg.protectedPaths)
+          ) {
+            protectedPathMatch = true;
+            break;
+          }
+        }
       }
       if (
         (cfg.deniedPaths.length > 0 || cfg.allowInsideWorkingDirectory) &&

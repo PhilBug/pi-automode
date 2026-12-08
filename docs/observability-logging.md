@@ -125,11 +125,13 @@ The entry follows all related classifier-usage `message` entries. It precedes th
 | `decisionId` | matches the `decision` entry for the same call |
 | `model` | classifier model, for example `anthropic/claude-haiku-4` |
 | `reasoning` | `server-default`, or the explicit requested and effective model-supported level |
-| `prompt.system` | the full system policy with `environment`/`allow`/`soft_deny`/`hard_deny` rules interpolated |
-| `prompt.context` | the shared context message: loaded project instructions + classifier transcript |
+| `prompt.system` | the full system policy with `environment`/`allow`/`soft_deny`/`hard_deny` rules interpolated (omitted on decision-only allows) |
+| `prompt.context` | the shared context message: loaded project instructions + classifier transcript (omitted on decision-only allows) |
 | `prompt.action` | the complete, untruncated current tool action JSON |
-| `prompt.fastInstruction` | the exact one-token filter instruction |
-| `prompt.detailedInstruction` | the exact structured-review instruction |
+| `prompt.fastInstruction` | the exact one-token filter instruction (omitted on decision-only allows) |
+| `prompt.detailedInstruction` | the exact structured-review instruction (omitted on decision-only allows) |
+| `prompt.decisionState` | the static policy + action object sent to the decision model when `decisionGateMode` is active |
+| `prompt.decisionQuestions` | the structured question schema sent to the decision model when `decisionGateMode` is active |
 | `attempts` | one entry per classifier model call (see below) |
 | `durationMs` | total classifier time |
 | `parsed` | the final decision that was acted on (`{ decision, tier, reason }`) |

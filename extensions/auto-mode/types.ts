@@ -275,11 +275,11 @@ export type ClassifierIo = {
   model: string;
   reasoning: ClassifierReasoning;
   prompt: {
-    system: string;
-    context: string;
+    system?: string;
+    context?: string;
     action: string;
-    fastInstruction: string;
-    detailedInstruction: string;
+    fastInstruction?: string;
+    detailedInstruction?: string;
     decisionState?: Record<string, unknown>;
     decisionQuestions?: Record<string, DecisionClassifierQuestion>;
   };

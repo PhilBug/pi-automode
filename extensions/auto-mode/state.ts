@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DENIAL_HISTORY_LIMIT } from "./constants.ts";
+import { resolveDecisionGatePolicy } from "./decision-gate.ts";
 import type { AutoModeState, DenialRecord, EffectiveConfig } from "./types.ts";
 import { safeJson, truncateMiddle } from "./utils.ts";
 
@@ -30,14 +31,22 @@ export function classifierStatusLines(
   includeFailureReasons = false,
 ): string[] {
   const failures = state.lastClassifier?.failures ?? [];
+  const gatePolicy = resolveDecisionGatePolicy(config);
+  let decisionGateLine = "off";
+  if (gatePolicy.enabled && gatePolicy.modelSpec) {
+    const modeLabel = gatePolicy.downgradedToShadow
+      ? "shadow (enforce requested; model not calibrated)"
+      : gatePolicy.effectiveMode;
+    const thresholdLabel = gatePolicy.thresholdRaised
+      ? `threshold ${gatePolicy.effectiveThreshold} (configured ${gatePolicy.configuredThreshold})`
+      : `threshold ${gatePolicy.effectiveThreshold}`;
+    decisionGateLine =
+      `${modeLabel} (${gatePolicy.modelSpec}, ${thresholdLabel}, timeout ${config.decisionGateTimeoutMs}ms)`;
+  }
   return [
     `classifier: ${config.classifierModel ?? "current session model"}`,
     `classifier fallbacks: ${config.classifierFallbackModels.join(" → ") || "none"}`,
-    `decision gate: ${
-      config.decisionGateMode === "off" || !config.decisionGateModel
-        ? "off"
-        : `${config.decisionGateMode} (${config.decisionGateModel}, threshold ${config.decisionGateAllowThreshold}, timeout ${config.decisionGateTimeoutMs}ms)`
-    }`,
+    `decision gate: ${decisionGateLine}`,
     `last classifier model: ${state.lastClassifier?.model ?? "none"}`,
     `last classifier failures: ${failures.length === 0 ? "none" : failures.map(
       (failure) => `${failure.model} (${includeFailureReasons ? failure.reason : failure.kind})`,

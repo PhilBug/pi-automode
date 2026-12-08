@@ -16,7 +16,13 @@ import {
   CLASSIFIER_SYSTEM_PROMPT,
   DEFAULT_FAST_CLASSIFIER_MAX_TOKENS,
 } from "./constants.ts";
-import { runDecisionGate } from "./decision-gate.ts";
+import {
+  CALIBRATED_DECISION_GATE_PROFILES,
+  type CalibratedDecisionGateProfile,
+  type DecisionGateRunResult,
+  resolveDecisionGatePolicy,
+  runDecisionGate,
+} from "./decision-gate.ts";
 import { formatModelSpec, parseModelSpec } from "./model.ts";
 import { buildClassifierTranscript } from "./transcript.ts";
 import type {
@@ -935,187 +941,228 @@ export function classifierCacheSessionId(ctx: ExtensionContext): string {
   return `pi-automode-${digest}`;
 }
 
-export const defaultClassifyAction: ClassifyAction = async (
-  ctx,
-  config,
-  action,
-  loadedContext,
-  actionContext,
-): Promise<ClassifyResult> => {
-  const run: NonNullable<ClassifyResult["classifier"]> = { failures: [] };
-  let result: ClassifyResult = {
-    decision: "block", tier: "none",
-    reason: "No classifier model/API key available; auto mode fails closed.",
-    reasoning: classifierReasoningForConfig(config.classifierReasoningLevel),
-  };
-  let io: ClassifyResult["io"];
-  const systemPrompt = buildClassifierPrompt(config);
-  const transcript = buildClassifierTranscript(ctx, {
-    maxUserTokens: config.maxUserTranscriptTokens,
-    maxToolTokens: config.maxToolTranscriptTokens,
-  });
-  const contextText = `<loaded-project-instructions>\n${
-    loadedContext || "(none)"
-  }\n</loaded-project-instructions>\n\n<classifier-transcript>\n${
-    transcript || "(none)"
-  }\n</classifier-transcript>`;
-  const contextMessage: UserMessage = {
-    role: "user",
-    content: [{ type: "text", text: contextText }],
-    timestamp: Date.now(),
-  };
-  const attempts: ClassifierIoAttempt[] = [];
-  const started = Date.now();
-  const ioPrompt: NonNullable<ClassifyResult["io"]>["prompt"] = {
-    system: systemPrompt,
-    context: contextText,
+export function createDefaultClassifyAction(
+  calibratedProfiles: Record<string, CalibratedDecisionGateProfile> =
+    CALIBRATED_DECISION_GATE_PROFILES,
+): ClassifyAction {
+  return async (
+    ctx,
+    config,
     action,
-    fastInstruction: CLASSIFIER_FAST_INSTRUCTION,
-    detailedInstruction: CLASSIFIER_DETAILED_INSTRUCTION,
-  };
-  const actionMessage = buildClassifierActionMessage(action);
-  const sessionId = classifierCacheSessionId(ctx);
+    loadedContext,
+    actionContext,
+  ): Promise<ClassifyResult> => {
+    const run: NonNullable<ClassifyResult["classifier"]> = { failures: [] };
+    let result: ClassifyResult = {
+      decision: "block", tier: "none",
+      reason: "No classifier model/API key available; auto mode fails closed.",
+      reasoning: classifierReasoningForConfig(config.classifierReasoningLevel),
+    };
+    let io: ClassifyResult["io"];
+    const attempts: ClassifierIoAttempt[] = [];
+    const started = Date.now();
+    const ioPrompt: NonNullable<ClassifyResult["io"]>["prompt"] = { action };
+    const sessionId = classifierCacheSessionId(ctx);
 
-  let skipChatFastStage = false;
-  if (config.decisionGateMode !== "off" && config.decisionGateModel) {
-    const gateResult = await runDecisionGate(
-      ctx,
-      config,
-      action,
-      actionContext,
-      sessionId,
-      (attempt) => attempts.push(attempt),
-    );
-    if (gateResult.outcome === "cancelled") {
-      return {
-        ...CANCELLED,
-        reasoning: { mode: "not-applicable" },
-        classifier: run,
-        io: {
-          model: gateResult.modelSpec,
-          reasoning: { mode: "not-applicable" },
-          prompt: ioPrompt,
-          attempts,
-          durationMs: Date.now() - started,
+    let skipChatFastStage = false;
+    let shadowGatePromise: Promise<DecisionGateRunResult> | undefined;
+    const gatePolicy = resolveDecisionGatePolicy(config, calibratedProfiles);
+
+    if (gatePolicy.enabled && gatePolicy.modelSpec) {
+      if (gatePolicy.effectiveMode === "shadow") {
+        // Run shadow scoring concurrently with chat so shadow mode adds no serial
+        // latency before the authoritative chat classifier.
+        shadowGatePromise = runDecisionGate(
+          ctx,
+          config,
+          action,
+          actionContext,
+          sessionId,
+          (attempt) => attempts.push(attempt),
+          calibratedProfiles,
+        );
+        shadowGatePromise.catch(() => {});
+      } else {
+        const gateResult = await runDecisionGate(
+          ctx,
+          config,
+          action,
+          actionContext,
+          sessionId,
+          (attempt) => attempts.push(attempt),
+          calibratedProfiles,
+        );
+        if (gateResult.context) {
+          ioPrompt.decisionState = gateResult.context.state;
+          ioPrompt.decisionQuestions = gateResult.context.questions;
+        }
+        if (gateResult.outcome === "cancelled") {
+          return {
+            ...CANCELLED,
+            reasoning: { mode: "not-applicable" },
+            classifier: run,
+            io: {
+              model: gateResult.modelSpec,
+              reasoning: { mode: "not-applicable" },
+              prompt: ioPrompt,
+              attempts,
+              durationMs: Date.now() - started,
+            },
+          };
+        }
+        if (gateResult.outcome === "allow") {
+          run.model = gateResult.modelSpec;
+          const decision: ClassificationDecision = {
+            decision: "allow",
+            tier: "none",
+            reason: "Decision gate allowed routine action.",
+          };
+          return {
+            ...decision,
+            reasoning: { mode: "not-applicable" },
+            classifier: run,
+            io: {
+              model: gateResult.modelSpec,
+              reasoning: { mode: "not-applicable" },
+              prompt: ioPrompt,
+              attempts,
+              durationMs: Date.now() - started,
+            },
+          };
+        }
+        if (gateResult.failureCode) {
+          const failureKind =
+            gateResult.failureCode === "model_unavailable" ||
+            gateResult.failureCode === "registry_unsupported" ||
+            gateResult.failureCode === "invalid_model_spec" ||
+            gateResult.failureCode === "resolution_error"
+              ? "resolution"
+              : "request";
+          run.failures.push({
+            model: gateResult.modelSpec,
+            kind: failureKind,
+            reason: gateResult.failureCode,
+          });
+        }
+        skipChatFastStage = gateResult.nextStage === "detailed";
+      }
+    }
+
+    // Build chat prompt and transcript lazily so decision-only allows never
+    // log unused project instructions or transcript context.
+    const systemPrompt = buildClassifierPrompt(config);
+    const transcript = buildClassifierTranscript(ctx, {
+      maxUserTokens: config.maxUserTranscriptTokens,
+      maxToolTokens: config.maxToolTranscriptTokens,
+    });
+    const contextText = `<loaded-project-instructions>\n${
+      loadedContext || "(none)"
+    }\n</loaded-project-instructions>\n\n<classifier-transcript>\n${
+      transcript || "(none)"
+    }\n</classifier-transcript>`;
+    const contextMessage: UserMessage = {
+      role: "user",
+      content: [{ type: "text", text: contextText }],
+      timestamp: Date.now(),
+    };
+    ioPrompt.system = systemPrompt;
+    ioPrompt.context = contextText;
+    ioPrompt.fastInstruction = CLASSIFIER_FAST_INSTRUCTION;
+    ioPrompt.detailedInstruction = CLASSIFIER_DETAILED_INSTRUCTION;
+    const actionMessage = buildClassifierActionMessage(action);
+
+    for (const configured of [config.classifierModel, ...config.classifierFallbackModels]) {
+      if (ctx.signal?.aborted) {
+        result = { ...CANCELLED, reasoning: result.reasoning };
+        break;
+      }
+      const resolution = await resolveClassifier(ctx, config, configured);
+      if (ctx.signal?.aborted) {
+        result = { ...CANCELLED, reasoning: resolution.reasoning };
+        break;
+      }
+      if (!resolution.classifier || !resolution.completionPlan) {
+        result = {
+          decision: "block", tier: "none",
+          reason: "No classifier model/API key available; auto mode fails closed.",
+          reasoning: resolution.reasoning,
+        };
+        run.failures.push({
+          model: configured ?? (ctx.model ? formatModelSpec(ctx.model) : "current session model"),
+          ...resolution.failure!,
+        });
+        continue;
+      }
+      const classifier = resolution.classifier;
+      const completionPlan = resolution.completionPlan;
+      const model = formatModelSpec(classifier.model);
+      const stageOptions = {
+        sessionId,
+        timeoutMs: config.classifierTimeoutMs,
+        reasoningLevel: completionPlan.reasoningLevel,
+        onAttempt: (attempt: ClassifierIoAttempt) => {
+          run.model = model;
+          attempts.push({ ...attempt, model, reasoning: completionPlan.reasoning });
         },
       };
-    }
-    if (gateResult.context) {
-      ioPrompt.decisionState = gateResult.context.state;
-      ioPrompt.decisionQuestions = gateResult.context.questions;
-    }
-    if (gateResult.outcome === "allow") {
-      run.model = gateResult.modelSpec;
-      const decision: ClassificationDecision = {
-        decision: "allow",
-        tier: "none",
-        reason: "Decision gate allowed routine action.",
-      };
-      return {
-        ...decision,
-        reasoning: { mode: "not-applicable" },
-        classifier: run,
-        io: {
-          model: gateResult.modelSpec,
-          reasoning: { mode: "not-applicable" },
-          prompt: ioPrompt,
-          attempts,
-          durationMs: Date.now() - started,
-        },
-      };
-    }
-    if (gateResult.failureCode) {
-      const failureKind =
-        gateResult.failureCode === "model_unavailable" ||
-        gateResult.failureCode === "registry_unsupported" ||
-        gateResult.failureCode === "invalid_model_spec" ||
-        gateResult.failureCode === "resolution_error"
-          ? "resolution"
-          : "request";
-      run.failures.push({
-        model: gateResult.modelSpec,
-        kind: failureKind,
-        reason: gateResult.failureCode,
-      });
-    }
-    skipChatFastStage = gateResult.effectiveMode === "enforce" && gateResult.ran;
-  }
-
-  for (const configured of [config.classifierModel, ...config.classifierFallbackModels]) {
-    if (ctx.signal?.aborted) {
-      result = { ...CANCELLED, reasoning: result.reasoning };
-      break;
-    }
-    const resolution = await resolveClassifier(ctx, config, configured);
-    if (ctx.signal?.aborted) {
-      result = { ...CANCELLED, reasoning: resolution.reasoning };
-      break;
-    }
-    if (!resolution.classifier || !resolution.completionPlan) {
+      const { failure, ...decision } = skipChatFastStage
+        ? await classifyDetailedStage(
+          completionPlan.completeFn,
+          classifier,
+          { systemPrompt, contextMessage, actionMessage },
+          ctx.signal,
+          stageOptions,
+        )
+        : await classifyInStages(
+          completionPlan.completeFn,
+          classifier,
+          { systemPrompt, contextMessage, actionMessage },
+          ctx.signal,
+          {
+            ...stageOptions,
+            fastClassifierMaxTokens: config.fastClassifierMaxTokens,
+          },
+        );
       result = {
-        decision: "block", tier: "none",
-        reason: "No classifier model/API key available; auto mode fails closed.",
-        reasoning: resolution.reasoning,
+        ...(ctx.signal?.aborted ? CANCELLED : decision),
+        reasoning: completionPlan.reasoning,
       };
-      run.failures.push({
-        model: configured ?? (ctx.model ? formatModelSpec(ctx.model) : "current session model"),
-        ...resolution.failure!,
-      });
-      continue;
+      io = {
+        model,
+        reasoning: completionPlan.reasoning,
+        prompt: ioPrompt,
+        attempts,
+        durationMs: Date.now() - started,
+      };
+      if (ctx.signal?.aborted || failure !== "infrastructure") break;
+      run.failures.push({ model, kind: "request", reason: decision.reason });
     }
-    const classifier = resolution.classifier;
-    const completionPlan = resolution.completionPlan;
-    const model = formatModelSpec(classifier.model);
-    const stageOptions = {
-      sessionId,
-      timeoutMs: config.classifierTimeoutMs,
-      reasoningLevel: completionPlan.reasoningLevel,
-      onAttempt: (attempt: ClassifierIoAttempt) => {
-        run.model = model;
-        attempts.push({ ...attempt, model, reasoning: completionPlan.reasoning });
-      },
-    };
-    const { failure, ...decision } = skipChatFastStage
-      ? await classifyDetailedStage(
-        completionPlan.completeFn,
-        classifier,
-        { systemPrompt, contextMessage, actionMessage },
-        ctx.signal,
-        stageOptions,
-      )
-      : await classifyInStages(
-        completionPlan.completeFn,
-        classifier,
-        { systemPrompt, contextMessage, actionMessage },
-        ctx.signal,
-        {
-          ...stageOptions,
-          fastClassifierMaxTokens: config.fastClassifierMaxTokens,
-        },
-      );
-    result = {
-      ...(ctx.signal?.aborted ? CANCELLED : decision),
-      reasoning: completionPlan.reasoning,
-    };
-    io = {
-      model,
-      reasoning: completionPlan.reasoning,
-      prompt: ioPrompt,
-      attempts,
-      durationMs: Date.now() - started,
-    };
-    if (ctx.signal?.aborted || failure !== "infrastructure") break;
-    run.failures.push({ model, kind: "request", reason: decision.reason });
-  }
-  if (!io && attempts.length > 0) {
-    io = {
-      model: run.model ?? config.decisionGateModel ?? config.classifierModel ?? "unknown",
-      reasoning: result.reasoning as ClassifierReasoning,
-      prompt: ioPrompt,
-      attempts,
-      durationMs: Date.now() - started,
-    };
-  }
-  if (io) io.durationMs = Date.now() - started;
-  return { ...result, classifier: run, ...(io ? { io } : {}) };
-};
+
+    if (shadowGatePromise) {
+      try {
+        const shadowResult = await shadowGatePromise;
+        if (shadowResult.context) {
+          ioPrompt.decisionState = shadowResult.context.state;
+          ioPrompt.decisionQuestions = shadowResult.context.questions;
+        }
+      } catch {
+        // Shadow errors are already recorded on the decision attempt and never
+        // alter the authoritative chat verdict or pollute run.failures.
+      }
+    }
+
+    if (!io && attempts.length > 0) {
+      io = {
+        model: run.model ?? config.decisionGateModel ?? config.classifierModel ?? "unknown",
+        reasoning: result.reasoning as ClassifierReasoning,
+        prompt: ioPrompt,
+        attempts,
+        durationMs: Date.now() - started,
+      };
+    }
+    if (io) io.durationMs = Date.now() - started;
+    return { ...result, classifier: run, ...(io ? { io } : {}) };
+  };
+}
+
+export const defaultClassifyAction: ClassifyAction = createDefaultClassifyAction();

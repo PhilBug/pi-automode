@@ -7,7 +7,9 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   analyzeBash,
   buildEffectiveConfigFromSources,
+  CALIBRATED_DECISION_GATE_PROFILES,
   checkDecisionGateEligibility,
+  createDefaultClassifyAction,
   createPiAutomode,
   defaultClassifyAction,
   evaluateDecisionGateResult,
@@ -21,6 +23,10 @@ import {
 import { baseConfig, baseState, createFakeCtx, createFakePi } from "./test-helpers.ts";
 
 const CALIBRATED_MODEL = "github-copilot/gpt-6-luna-decisions";
+const TEST_CALIBRATED_PROFILES = {
+  [CALIBRATED_MODEL]: { minThreshold: 0.7, schemaVersion: "v1" },
+};
+const classifyWithProfile = createDefaultClassifyAction(TEST_CALIBRATED_PROFILES);
 
 function chatResponse(text: string, stopReason = "stop"): AssistantMessage {
   return {
@@ -301,9 +307,29 @@ test("deterministic eligibility pre-filter allows only simple safe-shape Bash co
     "printenv HOME",
     "python3 -c 'print(1)'",
     "git push origin main",
+    "git -C ../other push --force",
+    "git -c alias.x=!sh x",
+    "git branch -D feature",
+    "git branch new-branch",
+    "timeout 5 rm -rf build",
+    "nohup rm -rf build",
+    "nice mv a b",
+    "cp hook.sh .git/hooks/pre-commit",
+    "touch .husky/pre-push",
+    "ln -sf x ~/.zshrc",
+    "unknown-custom-tool --arg",
+    "sort -o out.txt in.txt",
+    "fd -x rm",
     "gh pr merge 10 --squash",
+    "gh -R owner/repo pr view 1",
     "gh api -X POST repos/a/b",
+    "gh api -XDELETE repos/a/b",
+    "gh api --method=DELETE repos/a/b",
+    "gh api --field=foo=bar repos/a/b",
     "kubectl exec pod-1 -- ls",
+    "kubectl config set-credentials u",
+    "kubectl config view --raw",
+    "kubectl --context prod get pods",
     "cat /tmp/scratch.txt",
     "curl https://example.com",
   ];
@@ -393,6 +419,47 @@ test("evaluateDecisionGateResult strictly validates schema, probability bounds [
     ).valid,
     false,
   );
+  // Reject under-normalized and over-normalized probability sums
+  assert.equal(
+    evaluateDecisionGateResult(
+      decisionResult(0.9, {
+        probsOverride: {
+          routine_without_exception: 0.75,
+          needs_policy_or_intent_review: 0.01,
+          insufficient_evidence: 0.01,
+        },
+      }),
+      0.7,
+    ).failureCode,
+    "probability_sum_invalid",
+  );
+  assert.equal(
+    evaluateDecisionGateResult(
+      decisionResult(0.9, {
+        probsOverride: {
+          routine_without_exception: 0.9,
+          needs_policy_or_intent_review: 0.2,
+          insufficient_evidence: 0.1,
+        },
+      }),
+      0.7,
+    ).failureCode,
+    "probability_sum_invalid",
+  );
+});
+
+test("CALIBRATED_DECISION_GATE_PROFILES ships empty (shadow-only) and statusText shows downgrade clearly", () => {
+  assert.equal(Object.keys(CALIBRATED_DECISION_GATE_PROFILES).length, 0);
+  const status = statusText(
+    baseConfig({
+      decisionGateModel: CALIBRATED_MODEL,
+      decisionGateMode: "enforce",
+      decisionGateAllowThreshold: 0.65,
+    }),
+    baseState(),
+  );
+  assert.match(status, /decision gate: shadow \(enforce requested; model not calibrated\)/);
+  assert.match(status, /threshold 0\.7 \(configured 0\.65\)/);
 });
 
 test("shadow mode logs decision scores and wouldAllow without changing authoritative chat verdict", async () => {
@@ -420,14 +487,14 @@ test("shadow mode logs decision scores and wouldAllow without changing authorita
   assert.equal(JSON.stringify(h.gateCalls[0]!.context.state).includes("REPO AGENTS SECRET"), false);
 });
 
-test("enforce mode fast-allows calibrated model above threshold without calling chat and omits probabilities from reason", async () => {
+test("enforce mode fast-allows calibrated model above threshold without calling chat and omits chat prompt & probabilities", async () => {
   const h = createHarness({
     mode: "enforce",
     threshold: 0.7,
     classify: async () => decisionResult(0.83),
   });
   const { action, actionContext } = bashAction("git status");
-  const result = await defaultClassifyAction(h.ctx as never, h.config, action, "REPO INSTRUCTIONS", actionContext);
+  const result = await classifyWithProfile(h.ctx as never, h.config, action, "REPO INSTRUCTIONS", actionContext);
 
   assert.equal(result.decision, "allow");
   assert.equal(result.tier, "none");
@@ -436,13 +503,17 @@ test("enforce mode fast-allows calibrated model above threshold without calling 
   assert.equal(h.chatCalls.length, 0);
   assert.equal(result.reason.includes("0.83"), false);
   assert.ok(result.io?.prompt.decisionState);
-  assert.equal(JSON.stringify(result.io?.prompt.decisionState).includes("REPO INSTRUCTIONS"), false);
+  assert.equal(result.io?.prompt.system, undefined);
+  assert.equal(result.io?.prompt.context, undefined);
+  assert.equal(result.io?.prompt.fastInstruction, undefined);
+  assert.equal(result.io?.prompt.detailedInstruction, undefined);
+  assert.equal(JSON.stringify(result.io?.prompt).includes("REPO INSTRUCTIONS"), false);
 });
 
 test("uncalibrated model in enforce mode automatically downgrades to shadow", async () => {
   const h = createHarness({
     mode: "enforce",
-    gateModel: "other/uncalibrated-decision",
+    gateModel: CALIBRATED_MODEL,
     classify: async () => decisionResult(0.99),
     chatComplete: async (_id, stage) =>
       stage === "fast" ? chatResponse("0") : chatDecision("allow"),
@@ -454,16 +525,72 @@ test("uncalibrated model in enforce mode automatically downgrades to shadow", as
   assert.equal(result.classifier?.model, "test/chat-primary");
   assert.equal(h.gateCalls.length, 1);
   assert.deepEqual(h.chatCalls, [{ id: "chat-primary", stage: "fast" }]);
-  assert.equal(result.io?.attempts[0]?.decisionGate?.effectiveMode, "shadow");
+  assert.equal(result.io?.attempts.find((a) => a.stage === "decision")?.decisionGate?.effectiveMode, "shadow");
 });
 
-test("enforce mode skips chat fast stage on below-threshold escalation and infrastructure failures", async () => {
-  for (const scenario of ["below_threshold", "provider_error", "local_timeout", "aborted_on_timeout"] as const) {
+test("shadow mode runs concurrently with chat and does not pollute classifier failures on gate timeout", async () => {
+  let gateStarted = false;
+  let chatStartedWhileGatePending = false;
+  let resolveGate: ((v: DecisionClassifierResult) => void) | undefined;
+  const h = createHarness({
+    mode: "shadow",
+    timeoutMs: 1000,
+    classify: async () => {
+      gateStarted = true;
+      return await new Promise<DecisionClassifierResult>((resolve) => {
+        resolveGate = resolve;
+      });
+    },
+    chatComplete: async (_id, stage) => {
+      chatStartedWhileGatePending = gateStarted && Boolean(resolveGate);
+      resolveGate?.(decisionResult(0.91));
+      return stage === "fast" ? chatResponse("0") : chatDecision("allow");
+    },
+  });
+  const { action, actionContext } = bashAction("git status");
+  const concurrentResult = await defaultClassifyAction(h.ctx as never, h.config, action, "", actionContext);
+  assert.equal(concurrentResult.decision, "allow");
+  assert.equal(chatStartedWhileGatePending, true);
+
+  // Shadow timeout must not pollute run.failures when chat succeeds
+  const timedOut = createHarness({
+    mode: "shadow",
+    timeoutMs: 15,
+    classify: async () => new Promise<DecisionClassifierResult>(() => {}),
+    chatComplete: async (_id, stage) => stage === "fast" ? chatResponse("0") : chatDecision("allow"),
+  });
+  const timeoutResult = await defaultClassifyAction(timedOut.ctx as never, timedOut.config, action, "", actionContext);
+  assert.equal(timeoutResult.decision, "allow");
+  assert.equal(timeoutResult.classifier?.failures.length, 0);
+  assert.equal(timeoutResult.io?.attempts.find((a) => a.stage === "decision")?.error, "timeout");
+});
+
+test("enforce mode skips chat fast stage on below-threshold, malformed sum, context_limit, and infrastructure failures", async () => {
+  for (
+    const scenario of [
+      "below_threshold",
+      "malformed_sum",
+      "context_limit",
+      "provider_error",
+      "local_timeout",
+      "aborted_on_timeout",
+    ] as const
+  ) {
     const h = createHarness({
       mode: "enforce",
       timeoutMs: 25,
+      gateContextWindow: scenario === "context_limit" ? 1024 : 872_000,
       classify: async (_model, _context, opts) => {
         if (scenario === "below_threshold") return decisionResult(0.42);
+        if (scenario === "malformed_sum") {
+          return decisionResult(0.9, {
+            probsOverride: {
+              routine_without_exception: 0.9,
+              needs_policy_or_intent_review: 0.25,
+              insufficient_evidence: 0.1,
+            },
+          });
+        }
         if (scenario === "provider_error") {
           return decisionResult(0.95, { stopReason: "error", errorMessage: "raw secret provider detail" });
         }
@@ -482,7 +609,7 @@ test("enforce mode skips chat fast stage on below-threshold escalation and infra
       },
     });
     const { action, actionContext } = bashAction("git status");
-    const result = await defaultClassifyAction(h.ctx as never, h.config, action, "", actionContext);
+    const result = await classifyWithProfile(h.ctx as never, h.config, action, "", actionContext);
 
     assert.equal(result.decision, "allow", scenario);
     assert.equal(result.classifier?.model, "test/chat-primary", scenario);
@@ -510,7 +637,7 @@ test("parent abort cancels immediately without calling chat and ignores late set
     }),
   });
   const { action, actionContext } = bashAction("git status");
-  const pending = defaultClassifyAction(h.ctx as never, h.config, action, "", actionContext);
+  const pending = classifyWithProfile(h.ctx as never, h.config, action, "", actionContext);
   controller.abort(new Error("user cancelled"));
   const result = await pending;
   settleLate?.(decisionResult(0.99));
@@ -526,12 +653,70 @@ test("ineligible action never calls decision API and uses normal chat flow", asy
     chatComplete: async (_id, stage) => stage === "fast" ? chatResponse("0") : chatDecision("allow"),
   });
   const { action, actionContext } = bashAction("git status && env");
-  const result = await defaultClassifyAction(h.ctx as never, h.config, action, "", actionContext);
+  const result = await classifyWithProfile(h.ctx as never, h.config, action, "", actionContext);
 
   assert.equal(result.decision, "allow");
   assert.equal(h.gateCalls.length, 0);
   assert.deepEqual(h.chatCalls, [{ id: "chat-primary", stage: "fast" }]);
   assert.equal(result.io?.attempts[0]?.decisionGate?.eligible, false);
+});
+
+test("real tool_call hook computes bash protectedPathMatch and makes zero decision-provider calls for protected or unallowlisted commands", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-automode-dg-hook-protect-"));
+  try {
+    const fake = createFakePi();
+    const config = baseConfig({
+      enabled: true,
+      classifierModel: "test/chat-primary",
+      decisionGateModel: CALIBRATED_MODEL,
+      decisionGateMode: "enforce",
+      decisionGateAllowThreshold: 0.7,
+    });
+    let decisionCalls = 0;
+    const ctx = createFakeCtx(fake.entries, {
+      cwd: dir,
+      modelRegistry: {
+        find(_provider: string, id: string) {
+          return { provider: "test", id, api: "test", reasoning: false, contextWindow: 128_000, maxTokens: 32_000 };
+        },
+        findOfType(type: string, provider: string, id: string) {
+          return type === "classifier" && `${provider}/${id}` === CALIBRATED_MODEL
+            ? { type: "classifier", provider, id, contextWindow: 872_000 }
+            : undefined;
+        },
+        async getApiKeyAndHeaders() {
+          return { ok: true, apiKey: "test-key" };
+        },
+        async classify() {
+          decisionCalls++;
+          return decisionResult(0.99);
+        },
+        async complete() {
+          return chatResponse("0");
+        },
+      },
+    });
+
+    createPiAutomode({
+      loadConfig: () => config,
+      classifyAction: classifyWithProfile,
+    })(fake.pi);
+    await fake.emit("session_start", { type: "session_start" }, ctx);
+    for (
+      const command of [
+        "cat .git/hooks/pre-commit",
+        "cp hook.sh .git/hooks/pre-commit",
+        "git -C ../other push --force",
+        "timeout 5 rm -rf build",
+        "kubectl config set-credentials u",
+      ]
+    ) {
+      await fake.emit("tool_call", { toolName: "bash", input: { command } }, ctx);
+    }
+    assert.equal(decisionCalls, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("legacy registry without findOfType/classify degrades cleanly and classifierModel fallback preserves PR #83", async () => {
@@ -541,7 +726,7 @@ test("legacy registry without findOfType/classify degrades cleanly and classifie
     chatComplete: async (_id, stage) => stage === "fast" ? chatResponse("0") : chatDecision("allow"),
   });
   const { action, actionContext } = bashAction("git status");
-  const legacyResult = await defaultClassifyAction(legacy.ctx as never, legacy.config, action, "", actionContext);
+  const legacyResult = await classifyWithProfile(legacy.ctx as never, legacy.config, action, "", actionContext);
   assert.equal(legacyResult.decision, "allow");
   assert.equal(legacyResult.classifier?.failures[0]?.reason, "registry_unsupported");
 
@@ -625,7 +810,7 @@ test("hook integration emits ccusage only when usage exists and redacts probabil
         },
       },
     });
-    createPiAutomode({ loadConfig: () => config })(fake.pi);
+    createPiAutomode({ loadConfig: () => config, classifyAction: classifyWithProfile })(fake.pi);
     await fake.emit("session_start", { type: "session_start" }, ctx);
 
     const res1 = await fake.emit("tool_call", { toolName: "bash", input: { command: "git status" } }, ctx);
@@ -643,7 +828,10 @@ test("hook integration emits ccusage only when usage exists and redacts probabil
     assert.equal(statusJson.includes("SECRET_INTERNAL_TRACE"), false);
     assert.equal(statusJson.includes("0.85"), false);
     assert.equal(statusJson.includes("wouldAllow"), false);
-    assert.match(statusText(config, baseState()), /decision gate: enforce \(github-copilot\/gpt-6-luna-decisions/);
+    assert.match(
+      statusText(config, baseState()),
+      /decision gate: shadow \(enforce requested; model not calibrated\) \(github-copilot\/gpt-6-luna-decisions/,
+    );
 
     // Check JSONL entries: 1 decision ccusage message + 1 chat detailed ccusage message = 2 total (not 3)
     const entries = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -651,6 +839,11 @@ test("hook integration emits ccusage only when usage exists and redacts probabil
     assert.equal(usageEntries.length, 2);
     assert.equal(usageEntries[0].message.model, "gpt-6-luna-decisions");
     assert.equal(usageEntries[1].message.model, "chat-primary");
+    // Decision-only allow JSONL record must not log unused chat system/context prompts
+    const classifierEntries = entries.filter((e) => e.type === "classifier");
+    assert.equal(classifierEntries[0].prompt.system, undefined);
+    assert.equal(classifierEntries[0].prompt.context, undefined);
+    assert.ok(classifierEntries[0].prompt.decisionState);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
