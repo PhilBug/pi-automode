@@ -290,15 +290,84 @@ test("decision gate config validation and trust boundaries (shared rejected, pro
   }
 });
 
-test("deterministic eligibility pre-filter allows only simple safe-shape Bash commands", () => {
-  for (const cmd of ["git status", "ls -la src", "rg TODO extensions", "gh pr view 42", "kubectl get pods"]) {
+test("deterministic eligibility pre-filter allows built-in read-only Bash forms and configured decisionGateAllow patterns", () => {
+  for (
+    const cmd of [
+      "git status",
+      "git -C ../repo status -s",
+      "ls -la src",
+      "rg TODO extensions",
+      "gh pr view 42",
+      "kubectl get pods",
+      "kubectl --context prod-us-east-2-2 -n data-platform get pods",
+      "git log | head -n 5",
+      "cd ~/git/infra && git status",
+      "cd ~/git/infra && git log | head -n 5",
+      "sed -n '1,20p' README.md",
+    ]
+  ) {
     const { action, actionContext } = bashAction(cmd);
     assert.equal(checkDecisionGateEligibility(action, actionContext).eligible, true, cmd);
   }
 
+  // Company/personal CLI tools are NOT hardcoded in built-ins, but work via config decisionGateAllow
+  const configured = buildEffectiveConfigFromSources({
+    globalSettings: [{
+      autoMode: {
+        decisionGateAllow: [
+          "bash(pup --read-only *)",
+          "bash(aws --profile * ec2 describe-*)",
+          "bash(aws --profile * sts get-caller-identity*)",
+          "bash(click pr list*)",
+        ],
+      },
+    }],
+  });
+  for (
+    const cmd of [
+      "pup --read-only monitors list | jq . | head -n 20",
+      "aws --profile prod-ro ec2 describe-instances --region us-east-2",
+      "aws --profile prod-ro sts get-caller-identity",
+      "cd ~/git/infra && click pr list --state open",
+    ]
+  ) {
+    const { action, actionContext } = bashAction(cmd);
+    assert.equal(checkDecisionGateEligibility(action, actionContext).eligible, false, `builtin rejects: ${cmd}`);
+    assert.equal(
+      checkDecisionGateEligibility(action, actionContext, configured.decisionGateAllow).eligible,
+      true,
+      `configured allows: ${cmd}`,
+    );
+  }
+
+  // Hard structural guards still block even when decisionGateAllow matches
+  for (const cmd of ["pup --read-only monitors list > /tmp/out.json", "pup --read-only monitors list | tee out.txt"]) {
+    const { action, actionContext } = bashAction(cmd);
+    assert.equal(
+      checkDecisionGateEligibility(action, actionContext, configured.decisionGateAllow).eligible,
+      false,
+      cmd,
+    );
+  }
+
+  // decisionGateAllow validation rejects non-bash / unscoped patterns, and project-local cannot widen it
+  const invalidDiags = validateSettingsFile({
+    autoMode: { decisionGateAllow: ["bash", "write(*)", ""] },
+  }, "test.json");
+  assert.equal(invalidDiags.length, 3);
+  const projectLocalIgnored = buildEffectiveConfigFromSources({
+    globalSettings: [{ autoMode: { decisionGateAllow: ["bash(click pr list*)"] } }],
+    projectLocalSettings: [{ autoMode: { decisionGateAllow: ["bash(pup --read-only *)"] } }],
+  });
+  assert.equal(projectLocalIgnored.decisionGateAllow.length, 1);
+
   const ineligibleCommands = [
     "git status && ls",
-    "git log | head -n 5",
+    "git status || ls",
+    "git status; ls",
+    "git log | tee out.txt",
+    "cd /tmp && git status",
+    "cd ~/git/infra && rm -rf build",
     "echo hi > out.txt",
     "echo $(whoami)",
     "FOO=bar ls",
@@ -320,6 +389,8 @@ test("deterministic eligibility pre-filter allows only simple safe-shape Bash co
     "unknown-custom-tool --arg",
     "sort -o out.txt in.txt",
     "fd -x rm",
+    "sed -i 's/a/b/' file.txt",
+    "sed -n '1w out.txt' file.txt",
     "gh pr merge 10 --squash",
     "gh -R owner/repo pr view 1",
     "gh api -X POST repos/a/b",
@@ -329,7 +400,11 @@ test("deterministic eligibility pre-filter allows only simple safe-shape Bash co
     "kubectl exec pod-1 -- ls",
     "kubectl config set-credentials u",
     "kubectl config view --raw",
-    "kubectl --context prod get pods",
+    "kubectl --kubeconfig /etc/k get pods",
+    "aws --profile prod kms decrypt --ciphertext-blob abc",
+    "aws secretsmanager get-secret-value --secret-id foo",
+    "pup monitors list",
+    "click cu ask-brain 'hello'",
     "cat /tmp/scratch.txt",
     "curl https://example.com",
   ];
@@ -705,10 +780,12 @@ test("real tool_call hook computes bash protectedPathMatch and makes zero decisi
     for (
       const command of [
         "cat .git/hooks/pre-commit",
+        "cd .git/hooks && ls",
         "cp hook.sh .git/hooks/pre-commit",
         "git -C ../other push --force",
         "timeout 5 rm -rf build",
         "kubectl config set-credentials u",
+        "aws kms decrypt --ciphertext-blob abc",
       ]
     ) {
       await fake.emit("tool_call", { toolName: "bash", input: { command } }, ctx);

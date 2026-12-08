@@ -109,6 +109,8 @@ export type AutoModeSettings = {
   decisionGateMode?: DecisionGateMode;
   decisionGateAllowThreshold?: number;
   decisionGateTimeoutMs?: number;
+  /** Additional narrow `bash(...)` patterns eligible for the decision gate (global/inline only). */
+  decisionGateAllow?: unknown;
   /** When true, read-only tools (read/grep/find/ls) are classified instead of auto-allowed. */
   classifyReadOnlyTools?: boolean;
   /** Override the fast-stage completion token budget (default 512). */
@@ -165,6 +167,7 @@ export type EffectiveConfig = {
   decisionGateMode: DecisionGateMode;
   decisionGateAllowThreshold: number;
   decisionGateTimeoutMs: number;
+  decisionGateAllow: ToolPattern[];
   classifyReadOnlyTools: boolean;
   fastClassifierMaxTokens: number;
   classifierTimeoutMs: number;

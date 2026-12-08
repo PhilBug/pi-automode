@@ -296,6 +296,7 @@ export function validateSettingsFile(
         "decisionGateMode",
         "decisionGateAllowThreshold",
         "decisionGateTimeoutMs",
+        "decisionGateAllow",
         "classifyReadOnlyTools",
         "fastClassifierMaxTokens",
         "allowInsideWorkingDirectory",
@@ -386,6 +387,40 @@ export function validateSettingsFile(
         diagnostics.push(
           `${source}: autoMode.decisionGateTimeoutMs must be an integer from ${MIN_DECISION_GATE_TIMEOUT_MS} through ${MAX_DECISION_GATE_TIMEOUT_MS}`,
         );
+      }
+      if (hasOwn(autoMode, "decisionGateAllow")) {
+        const rawAllow = autoMode.decisionGateAllow;
+        if (!Array.isArray(rawAllow)) {
+          diagnostics.push(
+            `${source}: autoMode.decisionGateAllow must be an array of bash(...) pattern strings`,
+          );
+        } else {
+          for (const [index, entry] of rawAllow.entries()) {
+            if (typeof entry !== "string" || entry.trim().length === 0) {
+              diagnostics.push(
+                `${source}: autoMode.decisionGateAllow[${index}] must be a non-empty bash(...) pattern string`,
+              );
+              continue;
+            }
+            if (entry.length > MAX_WILDCARD_PATTERN_LENGTH) {
+              diagnostics.push(
+                `${source}: autoMode.decisionGateAllow[${index}] exceeds max pattern length`,
+              );
+              continue;
+            }
+            const parsed = parseToolPattern(entry);
+            if (
+              !parsed ||
+              isMalformedToolPattern(parsed) ||
+              parsed.toolName !== "bash" ||
+              !parsed.argumentPattern
+            ) {
+              diagnostics.push(
+                `${source}: autoMode.decisionGateAllow[${index}] must be a valid scoped bash(...) pattern`,
+              );
+            }
+          }
+        }
       }
       if (
         hasOwn(autoMode, "classifyReadOnlyTools") &&
@@ -671,6 +706,7 @@ const DECISION_GATE_KEYS = [
   "decisionGateMode",
   "decisionGateAllowThreshold",
   "decisionGateTimeoutMs",
+  "decisionGateAllow",
 ] as const;
 
 export function isDecisionGateMode(value: unknown): value is DecisionGateMode {
@@ -689,6 +725,25 @@ function isValidDecisionGateTimeout(value: unknown): value is number {
   return Number.isInteger(value) &&
     Number(value) >= MIN_DECISION_GATE_TIMEOUT_MS &&
     Number(value) <= MAX_DECISION_GATE_TIMEOUT_MS;
+}
+
+function parseDecisionGateAllowPatterns(raw: unknown): ToolPattern[] {
+  const values = stringArray(raw);
+  if (!values) return [];
+  const patterns: ToolPattern[] = [];
+  for (const value of values) {
+    if (value.length > MAX_WILDCARD_PATTERN_LENGTH) continue;
+    const parsed = parseToolPattern(value);
+    if (
+      parsed &&
+      !isMalformedToolPattern(parsed) &&
+      parsed.toolName === "bash" &&
+      parsed.argumentPattern
+    ) {
+      patterns.push(parsed);
+    }
+  }
+  return patterns;
 }
 
 function applyDecisionGateScalars(
@@ -720,6 +775,7 @@ function applyDecisionGateScalars(
       decisionGateTimeoutMs: nextTimeout,
     };
   }
+  const extraAllow = parseDecisionGateAllowPatterns(settings.decisionGateAllow);
   return {
     ...base,
     decisionGateModel: isValidClassifierModel(settings.decisionGateModel)
@@ -738,6 +794,9 @@ function applyDecisionGateScalars(
       )
       ? settings.decisionGateTimeoutMs
       : base.decisionGateTimeoutMs,
+    decisionGateAllow: extraAllow.length > 0
+      ? [...base.decisionGateAllow, ...extraAllow]
+      : base.decisionGateAllow,
   };
 }
 
@@ -828,6 +887,7 @@ export function buildEffectiveConfigFromSources(
     decisionGateMode: DEFAULT_DECISION_GATE_MODE,
     decisionGateAllowThreshold: DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
     decisionGateTimeoutMs: DEFAULT_DECISION_GATE_TIMEOUT_MS,
+    decisionGateAllow: [],
     classifyReadOnlyTools: DEFAULT_CLASSIFY_READ_ONLY_TOOLS,
     allowInsideWorkingDirectory: DEFAULT_ALLOW_INSIDE_WORKING_DIRECTORY,
     deniedPaths: [...DEFAULT_DENIED_PATHS],

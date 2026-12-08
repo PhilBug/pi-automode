@@ -643,20 +643,21 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       } else if (
         event.toolName === "bash" &&
         bashAnalysis &&
-        bashAnalysis.commands.length === 1 &&
-        bashAnalysis.commands[0]
+        bashAnalysis.commands.length > 0
       ) {
         const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
-        for (const arg of bashAnalysis.commands[0].effectiveCommand.args) {
-          if (!arg || arg.startsWith("-")) continue;
-          const resolved = resolveToolInputPath("read", ctx.cwd, arg) ?? arg;
-          const policyPath = resolvePathForPolicy(resolved) ?? resolved;
-          if (
-            isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
-            isProtectedPath(policyPath, policyCwd, cfg.protectedPaths)
-          ) {
-            protectedPathMatch = true;
-            break;
+        outer: for (const cmd of bashAnalysis.commands) {
+          for (const arg of cmd.effectiveCommand.args) {
+            if (!arg || arg.startsWith("-")) continue;
+            const resolved = resolveToolInputPath("read", ctx.cwd, arg) ?? arg;
+            const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+            if (
+              isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
+              isProtectedPath(policyPath, policyCwd, cfg.protectedPaths)
+            ) {
+              protectedPathMatch = true;
+              break outer;
+            }
           }
         }
       }

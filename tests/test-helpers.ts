@@ -153,6 +153,7 @@ export function baseConfig(overrides: Partial<EffectiveConfig> = {}): EffectiveC
 		decisionGateTimeoutMs: DEFAULT_DECISION_GATE_TIMEOUT_MS,
 		classifyReadOnlyTools: false,
 		allowInsideWorkingDirectory: false,
+		decisionGateAllow: [],
 		deniedPaths: [],
 		fastClassifierMaxTokens: 512,
 		classifierTimeoutMs: 20_000,

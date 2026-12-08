@@ -4,6 +4,7 @@ import {
   DECISION_GATE_MAX_CONTEXT_TOKENS,
   DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
 } from "./constants.ts";
+import { matchesToolPattern } from "./permissions.ts";
 import type {
   ClassifierActionContext,
   ClassifierIoAttempt,
@@ -14,6 +15,7 @@ import type {
   DecisionGateMode,
   DecisionRegistryApi,
   EffectiveConfig,
+  ToolPattern,
 } from "./types.ts";
 
 export const DECISION_GATE_SCHEMA_VERSION = "v1";
@@ -264,6 +266,54 @@ const READ_ONLY_BREW_SUBCOMMANDS = new Set([
   "--version",
 ]);
 
+const READ_ONLY_PIPE_FILTERS = new Set([
+  "cat",
+  "cut",
+  "egrep",
+  "fgrep",
+  "grep",
+  "head",
+  "jq",
+  "rg",
+  "sed",
+  "sort",
+  "tail",
+  "tr",
+  "uniq",
+  "wc",
+  "yq",
+]);
+
+function isReadOnlySed(args: string[]): boolean {
+  let hasQuiet = false;
+  for (const arg of args) {
+    if (arg === "-n" || arg === "--quiet" || arg === "--silent") {
+      hasQuiet = true;
+      continue;
+    }
+    if (
+      arg === "-i" ||
+      arg.startsWith("-i") ||
+      arg === "--in-place" ||
+      arg.startsWith("--in-place=")
+    ) {
+      return false;
+    }
+    // Reject sed write/execute commands (`w file`, `1w file`, `W file`, `/e`, `e `).
+    if (/(?:^|[;\s0-9$,/])[wW]\s|(?:^|[;\s0-9$,/])e(?:\s|$)|\/[a-z]*e\b/.test(arg)) {
+      return false;
+    }
+  }
+  return hasQuiet;
+}
+
+function isAllowlistedPipeFilter(name: string, args: string[]): boolean {
+  const lower = name.toLowerCase();
+  if (!READ_ONLY_PIPE_FILTERS.has(lower)) return false;
+  if (lower === "sed") return isReadOnlySed(args);
+  return isAllowlistedCommand(name, args);
+}
+
 function hasGhApiMutationFlag(args: string[]): boolean {
   for (const arg of args) {
     if (
@@ -332,13 +382,24 @@ function isAllowlistedCommand(name: string, args: string[]): boolean {
         args[0] === "version");
   }
 
-  // Reject any option before the subcommand (`git -C`, `git -c`, `git --git-dir`, etc.).
+  if (lower === "sed") {
+    return isReadOnlySed(args);
+  }
+
+  // Allow leading `-C <path>` only; reject `-c`, `--git-dir`, `--work-tree`, etc.
   if (lower === "git") {
-    const sub = args[0]?.toLowerCase();
+    let idx = 0;
+    while (idx < args.length && args[idx] === "-C") {
+      if (idx + 1 >= args.length || !args[idx + 1] || args[idx + 1]!.startsWith("-")) {
+        return false;
+      }
+      idx += 2;
+    }
+    const sub = args[idx]?.toLowerCase();
     if (!sub || sub.startsWith("-")) return false;
+    const rest = args.slice(idx + 1);
     if (READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return true;
     if (sub === "branch") {
-      const rest = args.slice(1);
       if (
         rest.some((arg) =>
           GIT_BRANCH_MUTATING_FLAGS.has(arg) ||
@@ -353,17 +414,14 @@ function isAllowlistedCommand(name: string, args: string[]): boolean {
       return hasList || !hasPositional;
     }
     if (sub === "tag") {
-      const rest = args.slice(1);
       return rest.length === 0 || rest.includes("-l") || rest.includes("--list");
     }
     if (sub === "remote") {
-      const rest = args.slice(1);
       if (rest.length === 0) return true;
       return rest[0] === "-v" || rest[0] === "--verbose" ||
         rest[0] === "show" || rest[0] === "get-url";
     }
     if (sub === "config") {
-      const rest = args.slice(1);
       return rest.length > 0 &&
         (rest.includes("--get") || rest.includes("--get-all") ||
           rest.includes("--list") || rest.includes("-l")) &&
@@ -388,9 +446,25 @@ function isAllowlistedCommand(name: string, args: string[]): boolean {
     return READ_ONLY_GH_PAIRS.has(`${first}:${second}`);
   }
 
-  // Reject any option before the subcommand (`kubectl --context ...`, etc.) and `config`.
+  // Allow leading `--context` / `-n` / `--namespace` only; reject `config` and other leading options.
   if (lower === "kubectl") {
-    const sub = args[0]?.toLowerCase();
+    let idx = 0;
+    while (idx < args.length && args[idx]!.startsWith("-")) {
+      const flag = args[idx]!;
+      if (flag === "--context" || flag === "-n" || flag === "--namespace") {
+        if (idx + 1 >= args.length || !args[idx + 1] || args[idx + 1]!.startsWith("-")) {
+          return false;
+        }
+        idx += 2;
+        continue;
+      }
+      if (flag.startsWith("--context=") || flag.startsWith("--namespace=")) {
+        idx += 1;
+        continue;
+      }
+      return false;
+    }
+    const sub = args[idx]?.toLowerCase();
     if (!sub || sub.startsWith("-")) return false;
     return READ_ONLY_KUBECTL_SUBCOMMANDS.has(sub);
   }
@@ -421,6 +495,7 @@ export type DecisionGateEligibility =
 export function checkDecisionGateEligibility(
   action: string,
   actionContext?: ClassifierActionContext,
+  extraAllowPatterns: ToolPattern[] = [],
 ): DecisionGateEligibility {
   if (!actionContext) {
     return { eligible: false, reasonCode: "missing_action_context" };
@@ -441,37 +516,89 @@ export function checkDecisionGateEligibility(
   if (!analysis || analysis.errors.length > 0 || !analysis.allowStructureSafe) {
     return { eligible: false, reasonCode: "unparsed_or_unsafe_bash" };
   }
-  if (analysis.commands.length !== 1 || analysis.redirects.length > 0) {
+  if (analysis.commands.length === 0 || analysis.redirects.length > 0) {
     return { eligible: false, reasonCode: "compound_or_redirected_bash" };
   }
+
+  const n = analysis.commands.length;
   const structureKey = analysis.structure.join("|");
-  if (structureKey !== "script:1|node:Statement:foreground:0|node:Command:0:0") {
-    return { eligible: false, reasonCode: "non_simple_bash_structure" };
+  const singleStructure = "script:1|node:Statement:foreground:0|node:Command:0:0";
+  const plainPipeStructure = n >= 2
+    ? `script:1|node:Statement:foreground:0|node:Pipeline:plain:plain:${
+      Array(n - 1).fill("|").join(",")
+    }|${Array(n).fill("node:Command:0:0").join("|")}`
+    : "";
+  const cdAndSingleStructure = n === 2
+    ? "script:1|node:Statement:foreground:0|node:AndOr:&&|node:Command:0:0|node:Command:0:0"
+    : "";
+  const cdAndPipeStructure = n >= 3
+    ? `script:1|node:Statement:foreground:0|node:AndOr:&&|node:Command:0:0|node:Pipeline:plain:plain:${
+      Array(n - 2).fill("|").join(",")
+    }|${Array(n - 1).fill("node:Command:0:0").join("|")}`
+    : "";
+
+  const isSingle = n === 1 && structureKey === singleStructure;
+  const isPlainPipe = n >= 2 && structureKey === plainPipeStructure;
+  const isCdAndSingle = n === 2 && structureKey === cdAndSingleStructure;
+  const isCdAndPipe = n >= 3 && structureKey === cdAndPipeStructure;
+
+  if (!isSingle && !isPlainPipe && !isCdAndSingle && !isCdAndPipe) {
+    return { eligible: false, reasonCode: "compound_or_redirected_bash" };
   }
-  const command = analysis.commands[0];
-  if (
-    !command ||
-    command.dynamic ||
-    command.dynamicName ||
-    command.dynamicShellScript ||
-    command.redirects.length > 0 ||
-    command.effectiveCommand.unresolvedTransparentDispatch
-  ) {
-    return { eligible: false, reasonCode: "dynamic_or_unresolved_bash" };
+
+  for (const command of analysis.commands) {
+    if (
+      !command ||
+      command.dynamic ||
+      command.dynamicName ||
+      command.dynamicShellScript ||
+      command.redirects.length > 0 ||
+      command.effectiveCommand.unresolvedTransparentDispatch
+    ) {
+      return { eligible: false, reasonCode: "dynamic_or_unresolved_bash" };
+    }
   }
-  const effectiveName = command.effectiveCommand.name ?? command.name;
-  if (!effectiveName) {
-    return { eligible: false, reasonCode: "missing_command_name" };
-  }
+
   if (TMP_PATH_PATTERN.test(action)) {
     return { eligible: false, reasonCode: "tmp_path_reference" };
   }
-  if (!isAllowlistedCommand(effectiveName, command.effectiveCommand.args)) {
+
+  let cmdStart = 0;
+  if (isCdAndSingle || isCdAndPipe) {
+    const cdCmd = analysis.commands[0]!;
+    const cdName = (cdCmd.effectiveCommand.name ?? cdCmd.name ?? "").toLowerCase();
+    const cdArgs = cdCmd.effectiveCommand.args;
+    if (cdName !== "cd" || cdArgs.length !== 1 || !cdArgs[0] || cdArgs[0].startsWith("-")) {
+      return { eligible: false, reasonCode: "compound_or_redirected_bash" };
+    }
+    cmdStart = 1;
+  }
+
+  const primary = analysis.commands[cmdStart]!;
+  const primaryName = primary.effectiveCommand.name ?? primary.name;
+  if (!primaryName) {
+    return { eligible: false, reasonCode: "missing_command_name" };
+  }
+  const primaryMatched =
+    isAllowlistedCommand(primaryName, primary.effectiveCommand.args) ||
+    extraAllowPatterns.some((pattern) =>
+      matchesToolPattern(pattern, "bash", { command: primary.text }, "", "no-match")
+    );
+  if (!primaryMatched) {
     return { eligible: false, reasonCode: "command_not_allowlisted" };
   }
+
+  for (let i = cmdStart + 1; i < analysis.commands.length; i += 1) {
+    const stage = analysis.commands[i]!;
+    const stageName = stage.effectiveCommand.name ?? stage.name;
+    if (!stageName || !isAllowlistedPipeFilter(stageName, stage.effectiveCommand.args)) {
+      return { eligible: false, reasonCode: "command_not_allowlisted" };
+    }
+  }
+
   return {
     eligible: true,
-    commandSummary: command.text,
+    commandSummary: analysis.commands.map((c) => c.text).join(" | "),
   };
 }
 
@@ -655,7 +782,11 @@ export async function runDecisionGate(
     return { outcome: "cancelled", modelSpec };
   }
 
-  const eligibility = checkDecisionGateEligibility(action, actionContext);
+  const eligibility = checkDecisionGateEligibility(
+    action,
+    actionContext,
+    config.decisionGateAllow,
+  );
   if (!eligibility.eligible) {
     onAttempt({
       model: modelSpec,
