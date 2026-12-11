@@ -1118,6 +1118,16 @@ function ignoredProjectLocalDecisionGateDiagnostics(
         `${file.path}: autoMode.decisionGateTimeoutMs (${autoMode.decisionGateTimeoutMs}) is ignored in project-local config because it does not tighten ${current.decisionGateTimeoutMs}`,
       );
     }
+    if (hasOwn(autoMode, "decisionGateAllow")) {
+      diagnostics.push(
+        `${file.path}: autoMode.decisionGateAllow is ignored in project-local config. Configure it globally or inline instead`,
+      );
+    }
+    if (hasOwn(autoMode, "decisionGateWriteAllow")) {
+      diagnostics.push(
+        `${file.path}: autoMode.decisionGateWriteAllow is ignored in project-local config. Configure it globally or inline instead`,
+      );
+    }
     current = applyDecisionGateScalars(current, autoMode, "project-local");
   }
   return diagnostics;

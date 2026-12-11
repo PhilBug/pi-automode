@@ -449,6 +449,29 @@ test("deterministic eligibility pre-filter allows built-in read-only Bash forms 
     "pup monitors list",
     "click cu ask-brain 'hello'",
     "curl https://example.com",
+    // Path-qualified executables & transparent wrappers (env/command/exec)
+    "./bin/cat README.md",
+    "/tmp/evil/ls",
+    "./git status",
+    "env GIT_EXTERNAL_DIFF=./x.sh git diff",
+    "command ls",
+    "exec ls",
+    // File-writing & program-execution flag bypasses
+    "rg --pre ./x.sh foo",
+    "fd -Hx rm",
+    "git grep -O'touch f #' foo",
+    "git diff --output=f",
+    "git branch -uorigin/main",
+    "sort -uo out in",
+    "sort --outp=out in",
+    "uniq in.txt out.txt",
+    "sed -n -ni 1d file.txt",
+    "sed -n --in-pl 1d file.txt",
+    "sed -n 's/a/b/pw out' file.txt",
+    "gh api -iXDELETE repos/a/b",
+    "gh api -if title=x repos/a/b",
+    "yq -Pi '.a=1' file.yaml",
+    "tree -o out.txt",
   ];
   for (const cmd of ineligibleCommands) {
     const { action, actionContext } = bashAction(cmd);
@@ -690,7 +713,7 @@ test("shadow mode runs concurrently with chat and does not pollute classifier fa
   assert.equal(concurrentResult.decision, "allow");
   assert.equal(chatStartedWhileGatePending, true);
 
-  // Shadow timeout must not pollute run.failures when chat succeeds
+  // Shadow timeout must not block chat return or pollute run.failures when chat succeeds
   const timedOut = createHarness({
     mode: "shadow",
     timeoutMs: 15,
@@ -700,6 +723,8 @@ test("shadow mode runs concurrently with chat and does not pollute classifier fa
   const timeoutResult = await defaultClassifyAction(timedOut.ctx as never, timedOut.config, action, "", actionContext);
   assert.equal(timeoutResult.decision, "allow");
   assert.equal(timeoutResult.classifier?.failures.length, 0);
+  // Shadow timeout settles asynchronously after chat returns and still records its attempt
+  await new Promise((r) => setTimeout(r, 30));
   assert.equal(timeoutResult.io?.attempts.find((a) => a.stage === "decision")?.error, "timeout");
 });
 
@@ -1150,4 +1175,99 @@ test("Stage B: decisionGateWriteAllow validation, path pre-filter, and shadow-on
   assert.equal(dgAttempt?.decisionGate?.wouldAllow, true);
   assert.equal(dgAttempt?.decisionGate?.passed, false);
 });
+
+test("review hardening: shadow does not block chat verdict, late abort fails closed, bg_run gets hard-deny, cd tracks protectedPath", async () => {
+  // 1. Slow shadow promise must NOT block returning the authoritative chat verdict
+  let releaseShadow: (() => void) | undefined;
+  const hSlow = createHarness({
+    mode: "shadow",
+    classify: () =>
+      new Promise<DecisionClassifierResult>((resolve) => {
+        releaseShadow = () => resolve(decisionResult(0.95));
+      }),
+    chatComplete: async (_id, stage) =>
+      stage === "fast" ? chatResponse("0") : chatDecision("allow"),
+  });
+  const a1 = bashAction("git status");
+  const fastResult = await defaultClassifyAction(hSlow.ctx as never, hSlow.config, a1.action, "", a1.actionContext);
+  assert.equal(fastResult.decision, "allow");
+  assert.equal(hSlow.gateCalls.length, 1);
+  // Shadow was still pending when defaultClassifyAction returned!
+  assert.ok(releaseShadow);
+  releaseShadow!();
+
+  // 2. Late abort at final verdict boundary fails closed instead of returning allow
+  const ac = new AbortController();
+  const hAbort = createHarness({
+    mode: "shadow",
+    signal: ac.signal,
+    classify: async () => decisionResult(0.95),
+    chatComplete: async () => {
+      ac.abort();
+      return chatResponse("0");
+    },
+  });
+  const abortRes = await defaultClassifyAction(hAbort.ctx as never, hAbort.config, a1.action, "", a1.actionContext);
+  assert.equal(abortRes.decision, "block");
+
+  // 3. bg_run (isAgent: false) shares deterministic hard-deny parity and reaches neither model
+  const dir = mkdtempSync(join(tmpdir(), "pi-automode-hardening-"));
+  try {
+    mkdirSync(join(dir, ".git", "hooks"), { recursive: true });
+    writeFileSync(join(dir, ".git", "hooks", "pre-commit"), "#!/bin/sh\n");
+    const fake = createFakePi();
+    let gateCalled = 0;
+    let chatCalled = 0;
+    const config = baseConfig({
+      classifierModel: "test/chat-primary",
+      decisionGateModel: CALIBRATED_MODEL,
+      decisionGateMode: "enforce",
+      decisionGateAllowThreshold: 0.6,
+    });
+    const ctx = createFakeCtx([], {
+      cwd: dir,
+      model: { id: "chat-primary", provider: "test", api: "test" } as any,
+      modelRegistry: {
+        find: (_provider: string, id: string) => ({ id, provider: "test", api: "test", reasoning: false, contextWindow: 128_000, maxTokens: 32_000 }),
+        getAll: () => [{ id: "chat-primary", provider: "test", api: "test" }],
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: {} }),
+        findOfType: () => ({ type: "classifier", provider: "github-copilot", id: "gpt-6-luna-decisions", api: "openai-decisions", contextWindow: 872_000 }),
+        classify: async () => {
+          gateCalled += 1;
+          return decisionResult(0.95);
+        },
+        complete: async () => {
+          chatCalled += 1;
+          return chatResponse("0");
+        },
+      },
+    });
+    const ext = createPiAutomode({ loadConfig: () => config });
+    ext(fake.pi as never);
+    await fake.emit("session_start", { type: "session_start" }, ctx);
+
+    // bg_run with a deterministic hard-deny command (writing to ~/.bashrc) is blocked deterministically
+    const bgDenied = await fake.emit(
+      "tool_call",
+      { toolName: "bg_run", input: { command: "echo pwn >> ~/.bashrc", isAgent: false } },
+      ctx,
+    ) as any;
+    assert.equal(bgDenied?.block, true);
+    assert.equal(gateCalled, 0);
+    assert.equal(chatCalled, 0);
+
+    // cd into protected .git/hooks && cat pre-commit must bypass decision gate (protectedPathMatch = true)
+    const cdProtected = await fake.emit(
+      "tool_call",
+      { toolName: "bash", input: { command: "cd .git/hooks && cat pre-commit" } },
+      ctx,
+    );
+    assert.equal(cdProtected, undefined);
+    assert.equal(gateCalled, 0);
+    assert.equal(chatCalled, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 

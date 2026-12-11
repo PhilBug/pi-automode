@@ -965,7 +965,8 @@ export function createDefaultClassifyAction(
     const sessionId = classifierCacheSessionId(ctx);
 
     let skipChatFastStage = false;
-    let shadowGatePromise: Promise<DecisionGateRunResult> | undefined;
+    let settledShadowGate: DecisionGateRunResult | undefined;
+    let shadowGateSettled = false;
     const gatePolicy = resolveDecisionGatePolicy(config, calibratedProfiles);
 
     if (gatePolicy.enabled && gatePolicy.modelSpec) {
@@ -973,9 +974,9 @@ export function createDefaultClassifyAction(
         actionContext?.toolName === "edit" ||
         actionContext?.toolName === "write";
       if (gatePolicy.effectiveMode === "shadow" || isWriteShadowOnly) {
-        // Run shadow scoring concurrently with chat so shadow mode adds no serial
-        // latency before the authoritative chat classifier.
-        shadowGatePromise = runDecisionGate(
+        // Run shadow scoring concurrently with chat without blocking the
+        // authoritative chat verdict when shadow is slower than chat.
+        const shadowGatePromise = runDecisionGate(
           ctx,
           config,
           action,
@@ -984,7 +985,15 @@ export function createDefaultClassifyAction(
           (attempt) => attempts.push(attempt),
           calibratedProfiles,
         );
-        shadowGatePromise.catch(() => {});
+        shadowGatePromise.then(
+          (shadowResult) => {
+            settledShadowGate = shadowResult;
+            shadowGateSettled = true;
+          },
+          () => {
+            shadowGateSettled = true;
+          },
+        );
       } else {
         const gateResult = await runDecisionGate(
           ctx,
@@ -1141,17 +1150,17 @@ export function createDefaultClassifyAction(
       run.failures.push({ model, kind: "request", reason: decision.reason });
     }
 
-    if (shadowGatePromise) {
-      try {
-        const shadowResult = await shadowGatePromise;
-        if (shadowResult.context) {
-          ioPrompt.decisionState = shadowResult.context.state;
-          ioPrompt.decisionQuestions = shadowResult.context.questions;
-        }
-      } catch {
-        // Shadow errors are already recorded on the decision attempt and never
-        // alter the authoritative chat verdict or pollute run.failures.
-      }
+    // If shadow already settled while chat ran, attach its prompt context;
+    // never block returning the authoritative chat verdict on a slow shadow call.
+    if (shadowGateSettled && settledShadowGate?.context) {
+      ioPrompt.decisionState = settledShadowGate.context.state;
+      ioPrompt.decisionQuestions = settledShadowGate.context.questions;
+    }
+
+    // Re-check cancellation at the final verdict boundary so a late abort
+    // can never return an earlier allow.
+    if (ctx.signal?.aborted) {
+      result = { ...CANCELLED, reasoning: result.reasoning };
     }
 
     if (!io && attempts.length > 0) {

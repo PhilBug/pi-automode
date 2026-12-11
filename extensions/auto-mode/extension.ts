@@ -32,6 +32,7 @@ import {
   writeGlobalClassifierModel,
 } from "./config.ts";
 import { deterministicHardDeny } from "./hard-deny.ts";
+import { resolveDecisionGatePolicy } from "./decision-gate.ts";
 import {
   createLogger,
   newDecisionId,
@@ -631,42 +632,6 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         !askRequiresClassifier &&
         !cfg.classifyReadOnlyTools &&
         READ_ONLY_TOOLS.has(event.toolName);
-      let protectedPathMatch = false;
-      let resolvedWritePath: string | undefined;
-      if (event.toolName === "write" || event.toolName === "edit") {
-        const inputPath = extractInputPath(event.toolName, input);
-        if (inputPath !== undefined) {
-          const resolved =
-            resolveToolInputPath(event.toolName, ctx.cwd, inputPath) ??
-            inputPath;
-          const policyPath = resolvePathForPolicy(resolved) ?? resolved;
-          resolvedWritePath = policyPath;
-          const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
-          protectedPathMatch =
-            isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
-            isProtectedPath(policyPath, policyCwd, cfg.protectedPaths);
-        }
-      } else if (
-        (event.toolName === "bash" || event.toolName === "bg_run") &&
-        bashAnalysis &&
-        bashAnalysis.commands.length > 0
-      ) {
-        const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
-        outer: for (const cmd of bashAnalysis.commands) {
-          for (const arg of cmd.effectiveCommand.args) {
-            if (!arg || arg.startsWith("-")) continue;
-            const resolved = resolveToolInputPath("read", ctx.cwd, arg) ?? arg;
-            const policyPath = resolvePathForPolicy(resolved) ?? resolved;
-            if (
-              isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
-              isProtectedPath(policyPath, policyCwd, cfg.protectedPaths)
-            ) {
-              protectedPathMatch = true;
-              break outer;
-            }
-          }
-        }
-      }
       if (
         (cfg.deniedPaths.length > 0 || cfg.allowInsideWorkingDirectory) &&
         PATH_BEARING_TOOLS.has(event.toolName)
@@ -793,6 +758,70 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
           summary,
           logCtx,
         );
+      }
+
+      // Compute decision-gate path metadata lazily, only when the gate is enabled
+      // and the call actually reaches classification.
+      let protectedPathMatch = false;
+      let resolvedWritePath: string | undefined;
+      if (resolveDecisionGatePolicy(cfg).enabled) {
+        if (event.toolName === "write" || event.toolName === "edit") {
+          const inputPath = extractInputPath(event.toolName, input);
+          if (inputPath !== undefined) {
+            const resolved =
+              resolveToolInputPath(event.toolName, ctx.cwd, inputPath) ??
+              inputPath;
+            const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+            resolvedWritePath = policyPath;
+            const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
+            protectedPathMatch =
+              isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
+              isProtectedPath(policyPath, policyCwd, cfg.protectedPaths);
+          }
+        } else if (
+          (event.toolName === "bash" || event.toolName === "bg_run") &&
+          bashAnalysis &&
+          bashAnalysis.commands.length > 0
+        ) {
+          let scanCwd = ctx.cwd;
+          const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
+          outer: for (const cmd of bashAnalysis.commands) {
+            const cmdName = (cmd.effectiveCommand.name ?? cmd.name ?? "")
+              .toLowerCase();
+            if (
+              cmdName === "cd" &&
+              cmd.effectiveCommand.args.length === 1 &&
+              cmd.effectiveCommand.args[0] &&
+              !cmd.effectiveCommand.args[0]!.startsWith("-")
+            ) {
+              const nextCwd =
+                resolveToolInputPath("read", scanCwd, cmd.effectiveCommand.args[0]!) ??
+                scanCwd;
+              const nextPolicy = resolvePathForPolicy(nextCwd) ?? nextCwd;
+              if (
+                isProtectedPath(nextCwd, ctx.cwd, cfg.protectedPaths) ||
+                isProtectedPath(nextPolicy, policyCwd, cfg.protectedPaths)
+              ) {
+                protectedPathMatch = true;
+                break outer;
+              }
+              scanCwd = nextCwd;
+              continue;
+            }
+            for (const arg of cmd.effectiveCommand.args) {
+              if (!arg || arg.startsWith("-")) continue;
+              const resolved = resolveToolInputPath("read", scanCwd, arg) ?? arg;
+              const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+              if (
+                isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
+                isProtectedPath(policyPath, policyCwd, cfg.protectedPaths)
+              ) {
+                protectedPathMatch = true;
+                break outer;
+              }
+            }
+          }
+        }
       }
 
       const decision = await classify(

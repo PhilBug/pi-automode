@@ -301,23 +301,64 @@ const READ_ONLY_BREW_SUBCOMMANDS = new Set([
   "--version",
 ]);
 
+/** Check whether any short-option cluster (before `--`) contains one of `chars`. */
+function hasShortFlagChar(args: string[], chars: string): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg.startsWith("--") || !arg.startsWith("-") || arg.length < 2) continue;
+    for (let i = 1; i < arg.length; i += 1) {
+      if (chars.includes(arg[i]!)) return true;
+    }
+  }
+  return false;
+}
+
+/** Check whether any long option (before `--`) starts with one of `prefixes`. */
+function hasLongFlagPrefix(args: string[], prefixes: string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (!arg.startsWith("--")) continue;
+    const eq = arg.indexOf("=");
+    const name = eq === -1 ? arg : arg.slice(0, eq);
+    if (prefixes.some((prefix) => name.startsWith(prefix))) return true;
+  }
+  return false;
+}
+
+/** Count positional (non-option) arguments, skipping values of options in `valueFlags`. */
+function countPositionalArgs(args: string[], valueFlags: Set<string>): number {
+  let count = 0;
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-") && arg.length > 1) {
+      if (valueFlags.has(arg)) i += 1;
+      continue;
+    }
+    count += 1;
+  }
+  return count;
+}
+
 function isReadOnlySed(args: string[]): boolean {
   let hasQuiet = false;
+  if (hasShortFlagChar(args, "if") || hasLongFlagPrefix(args, ["--in-pl", "--inpl", "--file"])) {
+    return false;
+  }
   for (const arg of args) {
     if (arg === "-n" || arg === "--quiet" || arg === "--silent") {
       hasQuiet = true;
       continue;
     }
+    // Reject sed write/execute commands (`w file`, `1w file`, `W file`, `s/.../.../w file`, `/e`, `e `).
     if (
-      arg === "-i" ||
-      arg.startsWith("-i") ||
-      arg === "--in-place" ||
-      arg.startsWith("--in-place=")
+      /(?:^|[;\s0-9$,/])[wW]\s|(?:^|[;\s0-9$,/])e(?:\s|$)|\/[a-z0-9]*[wWe]\b|s([^\s\\])[^\n]*\1[^\n]*\1[a-z0-9]*[wWe]\b/
+        .test(arg)
     ) {
-      return false;
-    }
-    // Reject sed write/execute commands (`w file`, `1w file`, `W file`, `/e`, `e `).
-    if (/(?:^|[;\s0-9$,/])[wW]\s|(?:^|[;\s0-9$,/])e(?:\s|$)|\/[a-z]*e\b/.test(arg)) {
       return false;
     }
   }
@@ -325,55 +366,53 @@ function isReadOnlySed(args: string[]): boolean {
 }
 
 function hasGhApiMutationFlag(args: string[]): boolean {
-  for (const arg of args) {
-    if (
-      arg === "-X" ||
-      arg === "--method" ||
-      arg === "-f" ||
-      arg === "-F" ||
-      arg === "--field" ||
-      arg === "--raw-field" ||
-      arg === "--input"
-    ) {
-      return true;
-    }
-    if (
-      arg.startsWith("-X") ||
-      arg.startsWith("--method=") ||
-      arg.startsWith("-f") ||
-      arg.startsWith("-F") ||
-      arg.startsWith("--field=") ||
-      arg.startsWith("--raw-field=") ||
-      arg.startsWith("--input=")
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return (
+    hasShortFlagChar(args, "XfF") ||
+    hasLongFlagPrefix(args, ["--method", "--field", "--raw-field", "--input"])
+  );
 }
+
+const UNIQ_VALUE_FLAGS = new Set([
+  "-f",
+  "-s",
+  "-w",
+  "--skip-fields",
+  "--skip-chars",
+  "--check-chars",
+  "--group",
+  "--all-repeated",
+]);
 
 function isAllowlistedCommand(name: string, args: string[]): boolean {
   const lower = name.toLowerCase();
 
   if (READ_ONLY_STANDALONE_COMMANDS.has(lower)) {
-    // Reject `sort -o` / `sort --output` which writes to disk.
+    // Reject `sort -o` / `-uo` / `--out*` which writes to disk.
     if (
       lower === "sort" &&
-      args.some((arg) =>
-        arg === "-o" || arg.startsWith("-o") || arg === "--output" ||
-        arg.startsWith("--output=")
-      )
+      (hasShortFlagChar(args, "o") || hasLongFlagPrefix(args, ["--out"]))
     ) {
       return false;
     }
-    // Reject `fd -x/-X/--exec/--exec-batch` which executes arbitrary commands.
+    // Reject `uniq` with an output-file operand (2+ positional args).
+    if (lower === "uniq" && countPositionalArgs(args, UNIQ_VALUE_FLAGS) > 1) {
+      return false;
+    }
+    // Reject `fd -x/-X/-Hx/--exec*` which executes arbitrary commands.
     if (
       lower === "fd" &&
-      args.some((arg) =>
-        arg === "-x" || arg === "-X" || arg === "--exec" ||
-        arg === "--exec-batch" || arg.startsWith("--exec=") ||
-        arg.startsWith("--exec-batch=")
-      )
+      (hasShortFlagChar(args, "xX") || hasLongFlagPrefix(args, ["--ex"]))
+    ) {
+      return false;
+    }
+    // Reject `rg --pre*` which runs a preprocessor executable.
+    if (lower === "rg" && hasLongFlagPrefix(args, ["--pre"])) {
+      return false;
+    }
+    // Reject `tree -o` / `--out*` which writes to disk.
+    if (
+      lower === "tree" &&
+      (hasShortFlagChar(args, "o") || hasLongFlagPrefix(args, ["--out"]))
     ) {
       return false;
     }
@@ -381,9 +420,8 @@ function isAllowlistedCommand(name: string, args: string[]): boolean {
   }
 
   if (lower === "yq") {
-    return !args.some((arg) =>
-      arg === "-i" || arg === "--inplace" || arg.startsWith("--inplace=")
-    );
+    return !hasShortFlagChar(args, "i") &&
+      !hasLongFlagPrefix(args, ["--inpl", "--in-pl"]);
   }
 
   if (VERSION_ONLY_COMMANDS.has(lower)) {
@@ -408,13 +446,27 @@ function isAllowlistedCommand(name: string, args: string[]): boolean {
     const sub = args[idx]?.toLowerCase();
     if (!sub || sub.startsWith("-")) return false;
     const rest = args.slice(idx + 1);
+    if (hasLongFlagPrefix(rest, ["--out", "--ext-diff"])) return false;
+    if (
+      sub === "grep" &&
+      (hasShortFlagChar(rest, "O") || hasLongFlagPrefix(rest, ["--open"]))
+    ) {
+      return false;
+    }
     if (READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return true;
     if (sub === "branch") {
       if (
-        rest.some((arg) =>
-          GIT_BRANCH_MUTATING_FLAGS.has(arg) ||
-          arg.startsWith("--set-upstream-to=")
-        )
+        hasShortFlagChar(rest, "cCdDfMmMu") ||
+        hasLongFlagPrefix(rest, [
+          "--copy",
+          "--delete",
+          "--edit-description",
+          "--force",
+          "--move",
+          "--set-upstream",
+          "--unset-upstream",
+        ]) ||
+        rest.some((arg) => GIT_BRANCH_MUTATING_FLAGS.has(arg))
       ) {
         return false;
       }
@@ -634,6 +686,16 @@ export function checkDecisionGateEligibility(
   }
 
   for (const command of analysis.commands) {
+    const rawToken = command.words[0] ?? "";
+    // Reject path-qualified executables (`./bin/cat`, `/tmp/evil/ls`) and
+    // transparent wrappers (`env`, `command`, `exec`) unwrapped by bash analysis.
+    if (
+      rawToken.includes("/") ||
+      rawToken.includes("\\") ||
+      command.name !== command.effectiveCommand.name
+    ) {
+      return { eligible: false, reasonCode: "command_not_allowlisted" };
+    }
     const cmdName = command.effectiveCommand.name ?? command.name;
     if (!cmdName) {
       return { eligible: false, reasonCode: "missing_command_name" };
