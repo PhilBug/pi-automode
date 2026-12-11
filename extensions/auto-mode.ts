@@ -10,6 +10,7 @@ export * from "./auto-mode/classifier.ts";
 export * from "./auto-mode/bash.ts";
 export * from "./auto-mode/config.ts";
 export * from "./auto-mode/constants.ts";
+export * from "./auto-mode/decision-gate.ts";
 export * from "./auto-mode/extension.ts";
 export * from "./auto-mode/hard-deny.ts";
 export * from "./auto-mode/log.ts";

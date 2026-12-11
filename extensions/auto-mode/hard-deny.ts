@@ -411,7 +411,11 @@ export function deterministicHardDeny(
     }
   }
 
-  if (toolName !== "bash") return undefined;
+  const isBgShell =
+    toolName === "bg_run" &&
+    input.isAgent === false &&
+    typeof input.command === "string";
+  if (toolName !== "bash" && !isBgShell) return undefined;
   const command = typeof input.command === "string" ? input.command : "";
   const analysis = bashAnalysis ?? analyzeBash(command);
   if (analysis.errors.length > 0) {

@@ -2,6 +2,9 @@ import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
+	DEFAULT_DECISION_GATE_MODE,
+	DEFAULT_DECISION_GATE_TIMEOUT_MS,
 	DEFAULT_LOG_CONFIG,
 	DEFAULT_PROTECTED_PATHS,
 	analyzeBash,
@@ -145,8 +148,13 @@ export function baseConfig(overrides: Partial<EffectiveConfig> = {}): EffectiveC
 	return {
 		enabled: true,
 		classifierFallbackModels: [],
+		decisionGateMode: DEFAULT_DECISION_GATE_MODE,
+		decisionGateAllowThreshold: DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
+		decisionGateTimeoutMs: DEFAULT_DECISION_GATE_TIMEOUT_MS,
 		classifyReadOnlyTools: false,
 		allowInsideWorkingDirectory: false,
+		decisionGateAllow: [],
+		decisionGateWriteAllow: [],
 		deniedPaths: [],
 		fastClassifierMaxTokens: 512,
 		classifierTimeoutMs: 20_000,

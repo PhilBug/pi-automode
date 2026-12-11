@@ -111,11 +111,11 @@ When logging is enabled, pi-automode writes this entry before the matching `deci
 | `message.model` | model ID returned by the classifier provider |
 | `message.usage` | provider-reported input, output, cache, total-token, and cost fields |
 
-For persisted sessions, `ccusage` reports this sidecar as a separate `-pi-automode` session. This entry contains no prompt or response text. When `classifierIo` is off, pi-automode still writes it.
+For persisted sessions, `ccusage` reports this sidecar as a separate `-pi-automode` session. This entry contains no prompt or response text. When `classifierIo` is off, pi-automode still writes it. If a structured decision-gate response omits `usage`, no `message` entry is written for that attempt.
 
 ### `classifier`
 
-If `classifierIo: true`, pi-automode writes a `classifier` entry. It writes this entry only for classifier-routed actions.
+If `classifierIo: true`, pi-automode writes a `classifier` entry. It writes this entry only for classifier-routed actions. When `decisionGateMode` is `"shadow"` or `"enforce"`, `attempts` may include a `stage: "decision"` entry containing `decisionAnswers` and `decisionGate` metadata (`mode`, `effectiveMode`, `schemaVersion`, `threshold`, `eligible`, `wouldAllow`, `passed`, `failureCode`). Probabilities and `wouldAllow` stay in local logs only and are omitted from `automode_inspect` and tool-hook block reasons.
 
 The entry follows all related classifier-usage `message` entries. It precedes the matching `decision` entry.
 
@@ -125,11 +125,13 @@ The entry follows all related classifier-usage `message` entries. It precedes th
 | `decisionId` | matches the `decision` entry for the same call |
 | `model` | classifier model, for example `anthropic/claude-haiku-4` |
 | `reasoning` | `server-default`, or the explicit requested and effective model-supported level |
-| `prompt.system` | the full system policy with `environment`/`allow`/`soft_deny`/`hard_deny` rules interpolated |
-| `prompt.context` | the shared context message: loaded project instructions + classifier transcript |
+| `prompt.system` | the full system policy with `environment`/`allow`/`soft_deny`/`hard_deny` rules interpolated (omitted on decision-only allows) |
+| `prompt.context` | the shared context message: loaded project instructions + classifier transcript (omitted on decision-only allows) |
 | `prompt.action` | the complete, untruncated current tool action JSON |
-| `prompt.fastInstruction` | the exact one-token filter instruction |
-| `prompt.detailedInstruction` | the exact structured-review instruction |
+| `prompt.fastInstruction` | the exact one-token filter instruction (omitted on decision-only allows) |
+| `prompt.detailedInstruction` | the exact structured-review instruction (omitted on decision-only allows) |
+| `prompt.decisionState` | the static policy + action object sent to the decision model when `decisionGateMode` is active |
+| `prompt.decisionQuestions` | the structured question schema sent to the decision model when `decisionGateMode` is active |
 | `attempts` | one entry per classifier model call (see below) |
 | `durationMs` | total classifier time |
 | `parsed` | the final decision that was acted on (`{ decision, tier, reason }`) |

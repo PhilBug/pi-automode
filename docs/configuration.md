@@ -77,6 +77,33 @@ The array uses replacement precedence: global, then trusted project-local, then 
 
 `/automode status` shows the primary model, fallback order, last-used model, and failed model attempts with reasons. `automode_inspect status` shows models and failure categories, but omits raw provider errors. Local decision logs include the last-used model and failure reasons even when `classifierIo` is off.
 
+### Structured decision-model fast gate (opt-in)
+
+Pi supports structured decision models (`type: "classifier"`, such as `github-copilot/gpt-6-luna-decisions`) via `ctx.modelRegistry.findOfType("classifier", ...)` and `ctx.modelRegistry.classify(...)`. You can enable an optional decision-model fast gate before the chat classifier:
+
+```json
+{
+  "autoMode": {
+    "decisionGateModel": "github-copilot/gpt-6-luna-decisions",
+    "decisionGateMode": "shadow",
+    "decisionGateAllowThreshold": 0.7,
+    "decisionGateTimeoutMs": 3000
+  }
+}
+```
+
+- `decisionGateModel`: `provider/model` string for a Pi `type: "classifier"` model. Structured classifier IDs cannot be used in `classifierModel`; putting one there triggers a resolution failure and continues through `classifierFallbackModels`.
+- `decisionGateMode`: `"off"` (default), `"shadow"`, or `"enforce"`. In `"shadow"` mode the gate runs concurrently with the chat classifier (without blocking the chat verdict if shadow is slower) and logs `wouldAllow` and probabilities to local observability logs (`classifierIo: true`) while keeping the chat classifier authoritative. `github-copilot/gpt-6-luna-decisions` is calibrated for `"enforce"` on the `v1` read gate with floor `0.60`; uncalibrated models automatically downgrade `"enforce"` to `"shadow"` (shown in `/automode status`).
+- `decisionGateAllowThreshold`: finite number in `[0.6, 1.0]` (default `0.70`, clamped to the model profile floor).
+- `decisionGateTimeoutMs`: per-call timeout in milliseconds (`500`–`30000`, default `3000`). A local timeout escalates to the chat detailed stage in `"enforce"` mode (and is ignored by chat in `"shadow"` mode); parent cancellation (`ctx.signal.aborted`) still fails closed immediately.
+- `decisionGateAllow`: optional array of additional scoped `bash(...)` patterns (e.g. `["bash(aws --profile * ec2 describe-*)", "bash(pup --read-only *)"]`) allowed to enter the read decision gate on top of the built-in generic read-only allowlist. Evaluated using the same `bash(...)` pattern matcher and still subject to all structural guards. Accepted only from global config and `PI_AUTOMODE_SETTINGS_JSON` (ignored in shared `.pi/automode.json` and project-local `.pi/automode.local.json`).
+- `decisionGateWriteAllow`: optional array of scoped `edit(...)` / `write(...)` path patterns (e.g. `["edit(/path/to/repo/**)", "write(/path/to/repo/**)"]`) for the opt-in `v2-write` gate. Always runs in **`"shadow"` mode only** (even when `decisionGateMode` is `"enforce"`), concurrently with chat, so it never authorizes a write and adds no serial latency. Excludes `protectedPaths`, `.git/`, `.husky/`, `.github/workflows/`, `.env*`, `*.sops.*`, and `pi-automode` paths. Accepted only from global config and `PI_AUTOMODE_SETTINGS_JSON` (ignored in shared and project-local configs).
+- **Deterministic eligibility pre-filter (read gate, `v1`)**: only `bash` and non-agent `bg_run` (`isAgent: false`) calls (<= 4 KB, no file redirects, heredocs, subshells, assignments, path-qualified executables like `./bin/cat`, transparent wrappers like `env`/`command`/`exec`, forced `permissions.ask`, or protected-path arguments including across `cd`) that consist solely of safe commands (single command, plain pipes, `&&`/`||`/`;` chains, and stderr-only redirects `2>&1` / `2>/dev/null`) from the built-in read-only allowlist (`git` including `-C <dir>`, `gh`, `kubectl` including `--context`/`-n`, `ls`, `cat`, `nl`, `rg`, `grep`, `fd`, `head`, `tail`, `wc`, `jq`, `yq`, `sed -n`, `sort`, `uniq`, `tree`, etc., with mutating/exec flags rejected) or `decisionGateAllow` patterns reach the decision model. Read-only commands referencing `/tmp` are eligible; deletions and writes remain excluded.
+- **Data transfer**:
+  - **Read gate (`v1`)**: sends only `environment`, `hard_deny`, `soft_deny`, and the action JSON — never repository instructions (`AGENTS.md`) or session transcripts.
+  - **Opted-in write gate (`v2-write`, shadow-only)**: sends `environment`, `allow`, `hard_deny`, `soft_deny`, up to 2,000 approximate tokens of **user-only** session messages (`user_intent`, excluding assistant tool calls, tool results, and `AGENTS.md`), and the serialized `edit`/`write` action to the configured decision provider. Shadow mode prevents the decision model from authorizing writes, but still sends that payload to the configured decision provider when `decisionGateWriteAllow` matches.
+- **Trust boundary**: shared `.pi/automode.json` cannot set any `decisionGate*` key. Trusted `.pi/automode.local.json` may only disable (`"off"`) or tighten (`decisionGateAllowThreshold` higher, `decisionGateTimeoutMs` lower); `decisionGateModel`, `decisionGateAllow`, and `decisionGateWriteAllow` are ignored in project-local config with a diagnostic.
+
 `allowInsideWorkingDirectory` adds a deterministic allow tier for the file tools. The default value is `false`. The file tools are `read`, `write`, `edit`, `grep`, `find`, and `ls`.
 
 The value `allowInsideWorkingDirectory: true` allows access to paths inside the working directory without classifier review. Pi-automode sends access to outside paths to the classifier. This rule also applies to read calls.

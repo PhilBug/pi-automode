@@ -32,6 +32,7 @@ import {
   writeGlobalClassifierModel,
 } from "./config.ts";
 import { deterministicHardDeny } from "./hard-deny.ts";
+import { resolveDecisionGatePolicy } from "./decision-gate.ts";
 import {
   createLogger,
   newDecisionId,
@@ -150,7 +151,7 @@ function logClassifierIo(decision: ClassifyResult, log: LogCtx): void {
 
   for (const attempt of decision.io.attempts) {
     const response = attempt.response;
-    if (!response) continue;
+    if (!response || !response.usage) continue;
     log.logger.append({
       type: "message",
       timestamp: new Date(response.timestamp).toISOString(),
@@ -489,7 +490,11 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       const isOwnedInspection = event.toolName === INSPECT_TOOL &&
         ownsInspectionTool();
       let bashAnalysis: BashAnalysis | undefined;
-      if (event.toolName === "bash") {
+      if (
+        event.toolName === "bash" ||
+        (event.toolName === "bg_run" && input.isAgent === false &&
+          typeof input.command === "string")
+      ) {
         const source = typeof input.command === "string" ? input.command : "";
         try {
           bashAnalysis = (options.analyzeBash ?? analyzeBash)(source);
@@ -755,11 +760,83 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         );
       }
 
+      // Compute decision-gate path metadata lazily, only when the gate is enabled
+      // and the call actually reaches classification.
+      let protectedPathMatch = false;
+      let resolvedWritePath: string | undefined;
+      if (resolveDecisionGatePolicy(cfg).enabled) {
+        if (event.toolName === "write" || event.toolName === "edit") {
+          const inputPath = extractInputPath(event.toolName, input);
+          if (inputPath !== undefined) {
+            const resolved =
+              resolveToolInputPath(event.toolName, ctx.cwd, inputPath) ??
+              inputPath;
+            const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+            resolvedWritePath = policyPath;
+            const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
+            protectedPathMatch =
+              isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
+              isProtectedPath(policyPath, policyCwd, cfg.protectedPaths);
+          }
+        } else if (
+          (event.toolName === "bash" || event.toolName === "bg_run") &&
+          bashAnalysis &&
+          bashAnalysis.commands.length > 0
+        ) {
+          let scanCwd = ctx.cwd;
+          const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
+          outer: for (const cmd of bashAnalysis.commands) {
+            const cmdName = (cmd.effectiveCommand.name ?? cmd.name ?? "")
+              .toLowerCase();
+            if (
+              cmdName === "cd" &&
+              cmd.effectiveCommand.args.length === 1 &&
+              cmd.effectiveCommand.args[0] &&
+              !cmd.effectiveCommand.args[0]!.startsWith("-")
+            ) {
+              const nextCwd =
+                resolveToolInputPath("read", scanCwd, cmd.effectiveCommand.args[0]!) ??
+                scanCwd;
+              const nextPolicy = resolvePathForPolicy(nextCwd) ?? nextCwd;
+              if (
+                isProtectedPath(nextCwd, ctx.cwd, cfg.protectedPaths) ||
+                isProtectedPath(nextPolicy, policyCwd, cfg.protectedPaths)
+              ) {
+                protectedPathMatch = true;
+                break outer;
+              }
+              scanCwd = nextCwd;
+              continue;
+            }
+            for (const arg of cmd.effectiveCommand.args) {
+              if (!arg || arg.startsWith("-")) continue;
+              const resolved = resolveToolInputPath("read", scanCwd, arg) ?? arg;
+              const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+              if (
+                isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
+                isProtectedPath(policyPath, policyCwd, cfg.protectedPaths)
+              ) {
+                protectedPathMatch = true;
+                break outer;
+              }
+            }
+          }
+        }
+      }
+
       const decision = await classify(
         ctx,
         cfg,
         serializeClassifierAction(event.toolName, input),
         loadedContext,
+        {
+          toolName: event.toolName,
+          bashAnalysis,
+          resolvedPath: resolvedWritePath,
+          cwd: ctx.cwd,
+          askRequiresClassifier,
+          protectedPathMatch,
+        },
       );
       state.lastClassifier = decision.classifier;
       logClassifierIo(decision, logCtx);
