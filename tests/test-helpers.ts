@@ -154,6 +154,7 @@ export function baseConfig(overrides: Partial<EffectiveConfig> = {}): EffectiveC
 		classifyReadOnlyTools: false,
 		allowInsideWorkingDirectory: false,
 		decisionGateAllow: [],
+		decisionGateWriteAllow: [],
 		deniedPaths: [],
 		fastClassifierMaxTokens: 512,
 		classifierTimeoutMs: 20_000,

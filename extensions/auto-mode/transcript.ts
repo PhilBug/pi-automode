@@ -196,6 +196,18 @@ function selectToolEntries(
   };
 }
 
+/** Build user-only intent transcript (no tool calls, no tool results, no repo instructions). */
+export function buildUserIntentTranscript(
+  ctx: ExtensionContext,
+  maxUserTokens: number,
+): string {
+  const entries = collectTranscriptEntries(ctx);
+  const users = selectUserEntries(entries, maxUserTokens);
+  const lines = users.selected.map((entry) => entry.text);
+  if (users.omitted) lines.push("<user_entries_omitted />");
+  return lines.join("\n");
+}
+
 /** Build classifier evidence from user text and assistant tool-call payloads only. */
 export function buildClassifierTranscript(
   ctx: ExtensionContext,

@@ -60,6 +60,8 @@ export type DecisionRegistryApi = {
 export type ClassifierActionContext = {
   toolName: string;
   bashAnalysis?: BashAnalysis;
+  resolvedPath?: string;
+  cwd?: string;
   askRequiresClassifier: boolean;
   protectedPathMatch: boolean;
 };
@@ -111,6 +113,8 @@ export type AutoModeSettings = {
   decisionGateTimeoutMs?: number;
   /** Additional narrow `bash(...)` patterns eligible for the decision gate (global/inline only). */
   decisionGateAllow?: unknown;
+  /** Narrow `edit(...)` / `write(...)` path patterns eligible for the write decision gate (global/inline only). */
+  decisionGateWriteAllow?: unknown;
   /** When true, read-only tools (read/grep/find/ls) are classified instead of auto-allowed. */
   classifyReadOnlyTools?: boolean;
   /** Override the fast-stage completion token budget (default 512). */
@@ -168,6 +172,7 @@ export type EffectiveConfig = {
   decisionGateAllowThreshold: number;
   decisionGateTimeoutMs: number;
   decisionGateAllow: ToolPattern[];
+  decisionGateWriteAllow: ToolPattern[];
   classifyReadOnlyTools: boolean;
   fastClassifierMaxTokens: number;
   classifierTimeoutMs: number;

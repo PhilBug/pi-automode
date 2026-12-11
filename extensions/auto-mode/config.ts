@@ -297,6 +297,7 @@ export function validateSettingsFile(
         "decisionGateAllowThreshold",
         "decisionGateTimeoutMs",
         "decisionGateAllow",
+        "decisionGateWriteAllow",
         "classifyReadOnlyTools",
         "fastClassifierMaxTokens",
         "allowInsideWorkingDirectory",
@@ -417,6 +418,40 @@ export function validateSettingsFile(
             ) {
               diagnostics.push(
                 `${source}: autoMode.decisionGateAllow[${index}] must be a valid scoped bash(...) pattern`,
+              );
+            }
+          }
+        }
+      }
+      if (hasOwn(autoMode, "decisionGateWriteAllow")) {
+        const rawWriteAllow = autoMode.decisionGateWriteAllow;
+        if (!Array.isArray(rawWriteAllow)) {
+          diagnostics.push(
+            `${source}: autoMode.decisionGateWriteAllow must be an array of edit(...)/write(...) pattern strings`,
+          );
+        } else {
+          for (const [index, entry] of rawWriteAllow.entries()) {
+            if (typeof entry !== "string" || entry.trim().length === 0) {
+              diagnostics.push(
+                `${source}: autoMode.decisionGateWriteAllow[${index}] must be a non-empty edit(...)/write(...) pattern string`,
+              );
+              continue;
+            }
+            if (entry.length > MAX_WILDCARD_PATTERN_LENGTH) {
+              diagnostics.push(
+                `${source}: autoMode.decisionGateWriteAllow[${index}] exceeds max pattern length`,
+              );
+              continue;
+            }
+            const parsed = parseToolPattern(entry);
+            if (
+              !parsed ||
+              isMalformedToolPattern(parsed) ||
+              (parsed.toolName !== "edit" && parsed.toolName !== "write") ||
+              !parsed.argumentPattern
+            ) {
+              diagnostics.push(
+                `${source}: autoMode.decisionGateWriteAllow[${index}] must be a valid scoped edit(...) or write(...) pattern`,
               );
             }
           }
@@ -707,6 +742,7 @@ const DECISION_GATE_KEYS = [
   "decisionGateAllowThreshold",
   "decisionGateTimeoutMs",
   "decisionGateAllow",
+  "decisionGateWriteAllow",
 ] as const;
 
 export function isDecisionGateMode(value: unknown): value is DecisionGateMode {
@@ -746,6 +782,25 @@ function parseDecisionGateAllowPatterns(raw: unknown): ToolPattern[] {
   return patterns;
 }
 
+function parseDecisionGateWriteAllowPatterns(raw: unknown): ToolPattern[] {
+  const values = stringArray(raw);
+  if (!values) return [];
+  const patterns: ToolPattern[] = [];
+  for (const value of values) {
+    if (value.length > MAX_WILDCARD_PATTERN_LENGTH) continue;
+    const parsed = parseToolPattern(value);
+    if (
+      parsed &&
+      !isMalformedToolPattern(parsed) &&
+      (parsed.toolName === "edit" || parsed.toolName === "write") &&
+      parsed.argumentPattern
+    ) {
+      patterns.push(parsed);
+    }
+  }
+  return patterns;
+}
+
 function applyDecisionGateScalars(
   base: EffectiveConfig,
   settings: AutoModeSettings | undefined,
@@ -776,6 +831,9 @@ function applyDecisionGateScalars(
     };
   }
   const extraAllow = parseDecisionGateAllowPatterns(settings.decisionGateAllow);
+  const extraWriteAllow = parseDecisionGateWriteAllowPatterns(
+    settings.decisionGateWriteAllow,
+  );
   return {
     ...base,
     decisionGateModel: isValidClassifierModel(settings.decisionGateModel)
@@ -797,6 +855,9 @@ function applyDecisionGateScalars(
     decisionGateAllow: extraAllow.length > 0
       ? [...base.decisionGateAllow, ...extraAllow]
       : base.decisionGateAllow,
+    decisionGateWriteAllow: extraWriteAllow.length > 0
+      ? [...base.decisionGateWriteAllow, ...extraWriteAllow]
+      : base.decisionGateWriteAllow,
   };
 }
 
@@ -888,6 +949,7 @@ export function buildEffectiveConfigFromSources(
     decisionGateAllowThreshold: DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
     decisionGateTimeoutMs: DEFAULT_DECISION_GATE_TIMEOUT_MS,
     decisionGateAllow: [],
+    decisionGateWriteAllow: [],
     classifyReadOnlyTools: DEFAULT_CLASSIFY_READ_ONLY_TOOLS,
     allowInsideWorkingDirectory: DEFAULT_ALLOW_INSIDE_WORKING_DIRECTORY,
     deniedPaths: [...DEFAULT_DENIED_PATHS],

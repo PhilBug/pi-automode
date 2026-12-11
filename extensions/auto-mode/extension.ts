@@ -632,6 +632,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         !cfg.classifyReadOnlyTools &&
         READ_ONLY_TOOLS.has(event.toolName);
       let protectedPathMatch = false;
+      let resolvedWritePath: string | undefined;
       if (event.toolName === "write" || event.toolName === "edit") {
         const inputPath = extractInputPath(event.toolName, input);
         if (inputPath !== undefined) {
@@ -639,6 +640,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
             resolveToolInputPath(event.toolName, ctx.cwd, inputPath) ??
             inputPath;
           const policyPath = resolvePathForPolicy(resolved) ?? resolved;
+          resolvedWritePath = policyPath;
           const policyCwd = resolvePathForPolicy(ctx.cwd) ?? ctx.cwd;
           protectedPathMatch =
             isProtectedPath(resolved, ctx.cwd, cfg.protectedPaths) ||
@@ -801,6 +803,8 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
         {
           toolName: event.toolName,
           bashAnalysis,
+          resolvedPath: resolvedWritePath,
+          cwd: ctx.cwd,
           askRequiresClassifier,
           protectedPathMatch,
         },

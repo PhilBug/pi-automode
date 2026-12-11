@@ -969,7 +969,10 @@ export function createDefaultClassifyAction(
     const gatePolicy = resolveDecisionGatePolicy(config, calibratedProfiles);
 
     if (gatePolicy.enabled && gatePolicy.modelSpec) {
-      if (gatePolicy.effectiveMode === "shadow") {
+      const isWriteShadowOnly =
+        actionContext?.toolName === "edit" ||
+        actionContext?.toolName === "write";
+      if (gatePolicy.effectiveMode === "shadow" || isWriteShadowOnly) {
         // Run shadow scoring concurrently with chat so shadow mode adds no serial
         // latency before the authoritative chat classifier.
         shadowGatePromise = runDecisionGate(

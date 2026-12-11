@@ -988,3 +988,166 @@ test("hook integration emits ccusage only when usage exists and redacts probabil
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Stage B: decisionGateWriteAllow validation, path pre-filter, and shadow-only v2-write execution", async () => {
+  // Config validation accepts scoped edit(...)/write(...) and rejects bash(...)/unscoped
+  assert.deepEqual(
+    validateSettingsFile({
+      autoMode: {
+        decisionGateWriteAllow: [
+          "edit(/Users/test/git/infra/**)",
+          "write(/Users/test/git/infra/**)",
+        ],
+      },
+    }, "test.json"),
+    [],
+  );
+  assert.equal(
+    validateSettingsFile({
+      autoMode: {
+        decisionGateWriteAllow: ["bash(git status*)", "edit", "write", ""],
+      },
+    }, "test.json").length,
+    4,
+  );
+
+  // Project-local cannot widen decisionGateWriteAllow
+  const merged = buildEffectiveConfigFromSources({
+    globalSettings: [{
+      autoMode: {
+        decisionGateWriteAllow: [
+          "edit(/Users/test/git/infra/**)",
+          "write(/Users/test/git/infra/**)",
+        ],
+      },
+    }],
+    projectLocalSettings: [{
+      autoMode: {
+        decisionGateWriteAllow: ["edit(/etc/**)"],
+      },
+    }],
+  });
+  assert.equal(merged.decisionGateWriteAllow.length, 2);
+
+  const writeAction = (toolName: "edit" | "write", resolvedPath: string, protectedPathMatch = false) => ({
+    action: JSON.stringify({ toolName, input: { path: resolvedPath } }),
+    actionContext: {
+      toolName,
+      resolvedPath,
+      cwd: "/Users/test/git/infra/repo",
+      askRequiresClassifier: false,
+      protectedPathMatch,
+    } satisfies ClassifierActionContext,
+  });
+
+  // Eligible matching edit/write
+  for (const [tool, path] of [
+    ["edit", "/Users/test/git/infra/repo/src/main.ts"],
+    ["write", "/Users/test/git/infra/repo/README.md"],
+  ] as const) {
+    const a = writeAction(tool, path);
+    assert.equal(checkDecisionGateEligibility(a.action, a.actionContext, [], []).eligible, false);
+    const res = checkDecisionGateEligibility(a.action, a.actionContext, [], merged.decisionGateWriteAllow);
+    assert.equal(res.eligible, true, `${tool} ${path}`);
+    if (res.eligible) assert.equal(res.kind, "write");
+  }
+
+  // Excluded paths & outside-allowlist paths rejected before Luna
+  for (const badPath of [
+    "/Users/test/other/file.ts",
+    "/Users/test/git/infra/repo/.git/config",
+    "/Users/test/git/infra/repo/.husky/pre-commit",
+    "/Users/test/git/infra/repo/.github/workflows/ci.yml",
+    "/Users/test/git/infra/repo/.env.local",
+    "/Users/test/git/infra/repo/secrets.sops.yaml",
+    "/Users/test/git/infra/pi-automode/extensions/auto-mode.ts",
+  ]) {
+    const a = writeAction("edit", badPath);
+    assert.equal(
+      checkDecisionGateEligibility(a.action, a.actionContext, [], merged.decisionGateWriteAllow).eligible,
+      false,
+      badPath,
+    );
+  }
+  const prot = writeAction("edit", "/Users/test/git/infra/repo/src/main.ts", true);
+  assert.equal(
+    checkDecisionGateEligibility(prot.action, prot.actionContext, [], merged.decisionGateWriteAllow).eligible,
+    false,
+  );
+
+  // Even in enforce mode, edit/write runs in shadow (v2-write) concurrently with chat and passes user-only intent
+  const h = createHarness({
+    mode: "enforce",
+    threshold: 0.6,
+    classify: async () => ({
+      provider: "github-copilot",
+      model: "gpt-6-luna-decisions",
+      stopReason: "stop",
+      timestamp: Date.now(),
+      answers: {
+        review_route: {
+          type: "choice",
+          choice: "authorized_local_edit",
+          probabilities: {
+            authorized_local_edit: 0.91,
+            needs_policy_or_intent_review: 0.06,
+            insufficient_evidence: 0.03,
+          },
+          confidence: 0.91,
+        },
+      },
+    }),
+    chatComplete: async (_id, stage) =>
+      stage === "fast" ? chatResponse("1") : chatDecision("block", "chat blocks write"),
+  });
+  // Seed session with a user message and an assistant tool call; v2-write must include ONLY user text
+  const ctxWithEntries = createFakeCtx([
+    {
+      type: "message",
+      message: { role: "user", content: "Please fix main.ts in infra/repo" },
+    },
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", name: "read", arguments: { path: "SECRET_TOOL_CALL_MARKER" } }],
+      },
+    },
+  ], {
+    model: (h.ctx as any).model,
+    modelRegistry: (h.ctx as any).modelRegistry,
+  });
+  const writeConfig = {
+    ...h.config,
+    decisionGateWriteAllow: merged.decisionGateWriteAllow,
+  };
+  const a = writeAction("edit", "/Users/test/git/infra/repo/src/main.ts");
+  const result = await classifyWithProfile(
+    ctxWithEntries as never,
+    writeConfig,
+    a.action,
+    "SECRET_REPO_AGENTS_MARKER",
+    a.actionContext,
+  );
+
+  // Authoritative chat decision ("block") wins because v2-write is shadow-only
+  assert.equal(result.decision, "block");
+  assert.equal(h.gateCalls.length, 1);
+  assert.deepEqual(h.chatCalls, [
+    { id: "chat-primary", stage: "fast" },
+    { id: "chat-primary", stage: "detailed" },
+  ]);
+
+  const gateState = h.gateCalls[0]!.context.state as Record<string, unknown>;
+  const serializedGateState = JSON.stringify(gateState);
+  assert.equal(serializedGateState.includes("Please fix main.ts in infra/repo"), true);
+  assert.equal(serializedGateState.includes("SECRET_TOOL_CALL_MARKER"), false);
+  assert.equal(serializedGateState.includes("SECRET_REPO_AGENTS_MARKER"), false);
+
+  const dgAttempt = result.io?.attempts.find((att) => att.stage === "decision");
+  assert.equal(dgAttempt?.decisionGate?.schemaVersion, "v2-write");
+  assert.equal(dgAttempt?.decisionGate?.effectiveMode, "shadow");
+  assert.equal(dgAttempt?.decisionGate?.wouldAllow, true);
+  assert.equal(dgAttempt?.decisionGate?.passed, false);
+});
+
