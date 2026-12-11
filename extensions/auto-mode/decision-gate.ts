@@ -3,7 +3,9 @@ import {
   DECISION_GATE_MAX_ACTION_BYTES,
   DECISION_GATE_MAX_CONTEXT_TOKENS,
   DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
+  MIN_DECISION_GATE_ALLOW_THRESHOLD,
 } from "./constants.ts";
+import type { BashRedirectAnalysis } from "./bash.ts";
 import { matchesToolPattern } from "./permissions.ts";
 import type {
   ClassifierActionContext,
@@ -28,8 +30,9 @@ export type CalibratedDecisionGateProfile = {
 
 /**
  * Calibrated model profiles eligible for `"enforce"` mode.
- * `github-copilot/gpt-6-luna-decisions` calibrated from live shadow telemetry
- * (11 sessions, 61 eligible calls, 0 errors, 0 false allows, p50 675 ms).
+ * `github-copilot/gpt-6-luna-decisions` calibrated from live shadow + enforce
+ * telemetry (237 eligible calls, 0 errors, 0 false allows down to 0.60; pass
+ * rate 73.0% at 0.60 vs 40.5% at 0.70, p50 ~400 ms).
  * Uncalibrated models still run in `"shadow"` and downgrade `"enforce"` to `"shadow"`.
  */
 export const CALIBRATED_DECISION_GATE_PROFILES: Record<
@@ -37,7 +40,7 @@ export const CALIBRATED_DECISION_GATE_PROFILES: Record<
   CalibratedDecisionGateProfile
 > = {
   "github-copilot/gpt-6-luna-decisions": {
-    minThreshold: DEFAULT_DECISION_GATE_ALLOW_THRESHOLD,
+    minThreshold: MIN_DECISION_GATE_ALLOW_THRESHOLD,
     schemaVersion: DECISION_GATE_SCHEMA_VERSION,
   },
 };
@@ -116,8 +119,6 @@ export const DECISION_GATE_QUESTIONS_V1: Record<
   },
 };
 
-const TMP_PATH_PATTERN = /(?:^|[\s"'=:(])(?:\/private)?\/tmp(?:\/|$|[\s"':;)])/i;
-
 /**
  * Pure read-only standalone commands allowed in v1 without subcommand checks.
  * Mutating commands (`rm`, `mv`, `cp`, `touch`, `ln`, `chmod`, `tee`, etc.)
@@ -148,6 +149,7 @@ const READ_ONLY_STANDALONE_COMMANDS = new Set([
   "jq",
   "ls",
   "lsof",
+  "nl",
   "pgrep",
   "printf",
   "ps",
@@ -271,24 +273,6 @@ const READ_ONLY_BREW_SUBCOMMANDS = new Set([
   "--version",
 ]);
 
-const READ_ONLY_PIPE_FILTERS = new Set([
-  "cat",
-  "cut",
-  "egrep",
-  "fgrep",
-  "grep",
-  "head",
-  "jq",
-  "rg",
-  "sed",
-  "sort",
-  "tail",
-  "tr",
-  "uniq",
-  "wc",
-  "yq",
-]);
-
 function isReadOnlySed(args: string[]): boolean {
   let hasQuiet = false;
   for (const arg of args) {
@@ -310,13 +294,6 @@ function isReadOnlySed(args: string[]): boolean {
     }
   }
   return hasQuiet;
-}
-
-function isAllowlistedPipeFilter(name: string, args: string[]): boolean {
-  const lower = name.toLowerCase();
-  if (!READ_ONLY_PIPE_FILTERS.has(lower)) return false;
-  if (lower === "sed") return isReadOnlySed(args);
-  return isAllowlistedCommand(name, args);
 }
 
 function hasGhApiMutationFlag(args: string[]): boolean {
@@ -492,10 +469,38 @@ export type DecisionGateEligibility =
     reasonCode: string;
   };
 
+function isSafeStderrRedirect(redirect: BashRedirectAnalysis): boolean {
+  if (redirect.heredoc || redirect.targetDynamic || redirect.variableName) {
+    return false;
+  }
+  if (redirect.fileDescriptor !== 2) return false;
+  if (redirect.operator === ">&" && redirect.target === "1") return true;
+  if (redirect.operator === ">" && redirect.target === "/dev/null") return true;
+  return false;
+}
+
+function isSafeDecisionGateStructureToken(token: string): boolean {
+  if (token === "node:Statement:foreground:0") return true;
+  if (/^script:\d+$/.test(token)) return true;
+  if (/^node:Command:0:\d+$/.test(token)) return true;
+  if (/^node:Pipeline:plain:plain:\|(?:,\|)*$/.test(token)) return true;
+  if (/^node:AndOr:(?:&&|\|\|)(?:,(?:&&|\|\|))*$/.test(token)) return true;
+  if (/^redirect:2::(?:>&|>):file$/.test(token)) return true;
+  return false;
+}
+
+function isSafeCdCommand(name: string, args: string[]): boolean {
+  return name.toLowerCase() === "cd" &&
+    args.length === 1 &&
+    Boolean(args[0]) &&
+    !args[0]!.startsWith("-");
+}
+
 /**
  * Deterministic pre-filter using a positive read-only allowlist.
- * Unallowlisted commands, options before subcommands, compound bash, protected
- * paths, and non-bash tools never leave the host to the decision API.
+ * Unallowlisted commands, options before subcommands, file redirects,
+ * subshells/control-flow, protected paths, and non-bash tools (other than
+ * non-agent `bg_run`) never leave the host to the decision API.
  */
 export function checkDecisionGateEligibility(
   action: string,
@@ -505,7 +510,12 @@ export function checkDecisionGateEligibility(
   if (!actionContext) {
     return { eligible: false, reasonCode: "missing_action_context" };
   }
-  if (actionContext.toolName !== "bash") {
+  const isBashOrBgRun =
+    actionContext.toolName === "bash" || actionContext.toolName === "bg_run";
+  if (!isBashOrBgRun) {
+    return { eligible: false, reasonCode: "non_bash_tool" };
+  }
+  if (actionContext.toolName === "bg_run" && !actionContext.bashAnalysis) {
     return { eligible: false, reasonCode: "non_bash_tool" };
   }
   if (actionContext.askRequiresClassifier) {
@@ -521,33 +531,11 @@ export function checkDecisionGateEligibility(
   if (!analysis || analysis.errors.length > 0 || !analysis.allowStructureSafe) {
     return { eligible: false, reasonCode: "unparsed_or_unsafe_bash" };
   }
-  if (analysis.commands.length === 0 || analysis.redirects.length > 0) {
-    return { eligible: false, reasonCode: "compound_or_redirected_bash" };
-  }
-
-  const n = analysis.commands.length;
-  const structureKey = analysis.structure.join("|");
-  const singleStructure = "script:1|node:Statement:foreground:0|node:Command:0:0";
-  const plainPipeStructure = n >= 2
-    ? `script:1|node:Statement:foreground:0|node:Pipeline:plain:plain:${
-      Array(n - 1).fill("|").join(",")
-    }|${Array(n).fill("node:Command:0:0").join("|")}`
-    : "";
-  const cdAndSingleStructure = n === 2
-    ? "script:1|node:Statement:foreground:0|node:AndOr:&&|node:Command:0:0|node:Command:0:0"
-    : "";
-  const cdAndPipeStructure = n >= 3
-    ? `script:1|node:Statement:foreground:0|node:AndOr:&&|node:Command:0:0|node:Pipeline:plain:plain:${
-      Array(n - 2).fill("|").join(",")
-    }|${Array(n - 1).fill("node:Command:0:0").join("|")}`
-    : "";
-
-  const isSingle = n === 1 && structureKey === singleStructure;
-  const isPlainPipe = n >= 2 && structureKey === plainPipeStructure;
-  const isCdAndSingle = n === 2 && structureKey === cdAndSingleStructure;
-  const isCdAndPipe = n >= 3 && structureKey === cdAndPipeStructure;
-
-  if (!isSingle && !isPlainPipe && !isCdAndSingle && !isCdAndPipe) {
+  if (
+    analysis.commands.length === 0 ||
+    !analysis.redirects.every(isSafeStderrRedirect) ||
+    !analysis.structure.every(isSafeDecisionGateStructureToken)
+  ) {
     return { eligible: false, reasonCode: "compound_or_redirected_bash" };
   }
 
@@ -557,53 +545,34 @@ export function checkDecisionGateEligibility(
       command.dynamic ||
       command.dynamicName ||
       command.dynamicShellScript ||
-      command.redirects.length > 0 ||
       command.effectiveCommand.unresolvedTransparentDispatch
     ) {
       return { eligible: false, reasonCode: "dynamic_or_unresolved_bash" };
     }
-  }
-
-  if (TMP_PATH_PATTERN.test(action)) {
-    return { eligible: false, reasonCode: "tmp_path_reference" };
-  }
-
-  let cmdStart = 0;
-  if (isCdAndSingle || isCdAndPipe) {
-    const cdCmd = analysis.commands[0]!;
-    const cdName = (cdCmd.effectiveCommand.name ?? cdCmd.name ?? "").toLowerCase();
-    const cdArgs = cdCmd.effectiveCommand.args;
-    if (cdName !== "cd" || cdArgs.length !== 1 || !cdArgs[0] || cdArgs[0].startsWith("-")) {
+    if (!command.redirects.every(isSafeStderrRedirect)) {
       return { eligible: false, reasonCode: "compound_or_redirected_bash" };
     }
-    cmdStart = 1;
   }
 
-  const primary = analysis.commands[cmdStart]!;
-  const primaryName = primary.effectiveCommand.name ?? primary.name;
-  if (!primaryName) {
-    return { eligible: false, reasonCode: "missing_command_name" };
-  }
-  const primaryMatched =
-    isAllowlistedCommand(primaryName, primary.effectiveCommand.args) ||
-    extraAllowPatterns.some((pattern) =>
-      matchesToolPattern(pattern, "bash", { command: primary.text }, "", "no-match")
-    );
-  if (!primaryMatched) {
-    return { eligible: false, reasonCode: "command_not_allowlisted" };
-  }
-
-  for (let i = cmdStart + 1; i < analysis.commands.length; i += 1) {
-    const stage = analysis.commands[i]!;
-    const stageName = stage.effectiveCommand.name ?? stage.name;
-    if (!stageName || !isAllowlistedPipeFilter(stageName, stage.effectiveCommand.args)) {
+  for (const command of analysis.commands) {
+    const cmdName = command.effectiveCommand.name ?? command.name;
+    if (!cmdName) {
+      return { eligible: false, reasonCode: "missing_command_name" };
+    }
+    const matched =
+      isSafeCdCommand(cmdName, command.effectiveCommand.args) ||
+      isAllowlistedCommand(cmdName, command.effectiveCommand.args) ||
+      extraAllowPatterns.some((pattern) =>
+        matchesToolPattern(pattern, "bash", { command: command.text }, "", "no-match")
+      );
+    if (!matched) {
       return { eligible: false, reasonCode: "command_not_allowlisted" };
     }
   }
 
   return {
     eligible: true,
-    commandSummary: analysis.commands.map((c) => c.text).join(" | "),
+    commandSummary: analysis.source.trim(),
   };
 }
 
@@ -612,6 +581,7 @@ export function buildDecisionGateContext(
   config: EffectiveConfig,
   action: string,
   commandSummary: string,
+  toolName = "bash",
 ): DecisionClassifierContext {
   return {
     state: {
@@ -621,7 +591,7 @@ export function buildDecisionGateContext(
         soft_deny_rules: config.softDeny,
       },
       action: {
-        toolName: "bash",
+        toolName,
         command: commandSummary,
         raw_untrusted_input: action,
       },
@@ -857,6 +827,7 @@ export async function runDecisionGate(
     config,
     action,
     eligibility.commandSummary,
+    actionContext?.toolName ?? "bash",
   );
 
   // Guard context window conservatively before invoking classify().

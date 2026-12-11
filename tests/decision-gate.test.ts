@@ -304,11 +304,52 @@ test("deterministic eligibility pre-filter allows built-in read-only Bash forms 
       "cd ~/git/infra && git status",
       "cd ~/git/infra && git log | head -n 5",
       "sed -n '1,20p' README.md",
+      "nl -ba /tmp/review/file.ts | sed -n '1,20p'",
+      "cat /tmp/scratch.txt",
+      "cd /tmp && git status",
+      "git status && ls",
+      "git status || ls",
+      "git status; ls",
+      "git status\ngit diff",
+      "git status 2>&1",
+      "git status 2>/dev/null",
+      "git status 2>&1 | head -n 5",
     ]
   ) {
     const { action, actionContext } = bashAction(cmd);
     assert.equal(checkDecisionGateEligibility(action, actionContext).eligible, true, cmd);
   }
+
+  // Non-agent bg_run with read-only bash command is eligible; agent bg_run (no bashAnalysis) is not
+  const bgReadOnly = {
+    action: JSON.stringify({ toolName: "bg_run", input: { command: "git status 2>&1", isAgent: false } }),
+    actionContext: {
+      toolName: "bg_run",
+      bashAnalysis: analyzeBash("git status 2>&1"),
+      askRequiresClassifier: false,
+      protectedPathMatch: false,
+    } satisfies ClassifierActionContext,
+  };
+  assert.equal(checkDecisionGateEligibility(bgReadOnly.action, bgReadOnly.actionContext).eligible, true);
+  assert.equal(
+    checkDecisionGateEligibility(
+      JSON.stringify({ toolName: "bg_run", input: { command: "pi -p hi", isAgent: true } }),
+      { toolName: "bg_run", askRequiresClassifier: false, protectedPathMatch: false },
+    ).eligible,
+    false,
+  );
+  assert.equal(
+    checkDecisionGateEligibility(
+      JSON.stringify({ toolName: "bg_run", input: { command: "rm -rf build", isAgent: false } }),
+      {
+        toolName: "bg_run",
+        bashAnalysis: analyzeBash("rm -rf build"),
+        askRequiresClassifier: false,
+        protectedPathMatch: false,
+      },
+    ).eligible,
+    false,
+  );
 
   // Company/personal CLI tools are NOT hardcoded in built-ins, but work via config decisionGateAllow
   const configured = buildEffectiveConfigFromSources({
@@ -362,16 +403,18 @@ test("deterministic eligibility pre-filter allows built-in read-only Bash forms 
   assert.equal(projectLocalIgnored.decisionGateAllow.length, 1);
 
   const ineligibleCommands = [
-    "git status && ls",
-    "git status || ls",
-    "git status; ls",
     "git log | tee out.txt",
-    "cd /tmp && git status",
+    "git status && rm -rf build",
+    "git status; rm -rf build",
+    "git status 2>/tmp/err.txt",
+    "git status >/dev/null",
+    "git status >> out.txt",
     "cd ~/git/infra && rm -rf build",
     "echo hi > out.txt",
     "echo $(whoami)",
     "FOO=bar ls",
     "rm -rf build",
+    "rm -rf /tmp/scratch.txt",
     "env",
     "printenv HOME",
     "python3 -c 'print(1)'",
@@ -405,7 +448,6 @@ test("deterministic eligibility pre-filter allows built-in read-only Bash forms 
     "aws secretsmanager get-secret-value --secret-id foo",
     "pup monitors list",
     "click cu ask-brain 'hello'",
-    "cat /tmp/scratch.txt",
     "curl https://example.com",
   ];
   for (const cmd of ineligibleCommands) {
@@ -525,16 +567,27 @@ test("evaluateDecisionGateResult strictly validates schema, probability bounds [
 
 test("CALIBRATED_DECISION_GATE_PROFILES calibrates gpt-6-luna-decisions and statusText shows uncalibrated downgrade clearly", () => {
   assert.ok(CALIBRATED_DECISION_GATE_PROFILES[CALIBRATED_MODEL]);
+  assert.equal(CALIBRATED_DECISION_GATE_PROFILES[CALIBRATED_MODEL].minThreshold, 0.6);
   const calibratedStatus = statusText(
     baseConfig({
       decisionGateModel: CALIBRATED_MODEL,
       decisionGateMode: "enforce",
-      decisionGateAllowThreshold: 0.65,
+      decisionGateAllowThreshold: 0.6,
     }),
     baseState(),
   );
   assert.match(calibratedStatus, /decision gate: enforce \(github-copilot\/gpt-6-luna-decisions/);
-  assert.match(calibratedStatus, /threshold 0\.7 \(configured 0\.65\)/);
+  assert.match(calibratedStatus, /threshold 0\.6,/);
+
+  const raisedStatus = statusText(
+    baseConfig({
+      decisionGateModel: CALIBRATED_MODEL,
+      decisionGateMode: "enforce",
+      decisionGateAllowThreshold: 0.5,
+    }),
+    baseState(),
+  );
+  assert.match(raisedStatus, /threshold 0\.6 \(configured 0\.5\)/);
 
   const uncalibratedStatus = statusText(
     baseConfig({

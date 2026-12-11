@@ -489,7 +489,11 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
       const isOwnedInspection = event.toolName === INSPECT_TOOL &&
         ownsInspectionTool();
       let bashAnalysis: BashAnalysis | undefined;
-      if (event.toolName === "bash") {
+      if (
+        event.toolName === "bash" ||
+        (event.toolName === "bg_run" && input.isAgent === false &&
+          typeof input.command === "string")
+      ) {
         const source = typeof input.command === "string" ? input.command : "";
         try {
           bashAnalysis = (options.analyzeBash ?? analyzeBash)(source);
@@ -641,7 +645,7 @@ export function createPiAutomode(options: PiAutomodeOptions = {}) {
             isProtectedPath(policyPath, policyCwd, cfg.protectedPaths);
         }
       } else if (
-        event.toolName === "bash" &&
+        (event.toolName === "bash" || event.toolName === "bg_run") &&
         bashAnalysis &&
         bashAnalysis.commands.length > 0
       ) {
